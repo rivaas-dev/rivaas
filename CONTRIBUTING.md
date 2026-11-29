@@ -121,7 +121,7 @@ A dependency line names one pull request and its scope: `#8 binding/v0.4.0`, `#9
 
 An issue that starts with one module and later needs another keeps the existing branch. Prepare explains that, and it does not rename the branch or edit an open pull request. Check that the existing pull request does not use `Fixes` or `Closes` on the parent.
 
-If this branch depends on a module that is not merged and tagged yet, create opens a **draft**. A draft is not a request to merge. After the dependency is released, update the consumer's `go.mod`, push, and mark the pull request ready.
+Create writes that same line. For a module, the version is the one in the consumer `go.mod`, not another published tag that happens to contain the change. For `contrib`, the line is `#10 contrib`, with no status word. If that dependency is not merged, or the required tag is missing or does not contain the merge, create opens a draft and says what is missing. A draft may warn. Mark it ready only after the dependency pull request is merged and, for a module, that exact tag is on the remote. If create could not read a version, add the Depends on line by hand before marking the draft ready.
 
 Check progress with:
 

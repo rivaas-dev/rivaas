@@ -837,6 +837,32 @@ remote_tag_list() {
   printf '%s\n' "$file"
 }
 
+# 0 and REQ_VERSION set. 1 missing require. 2 unreadable. 3 not a release tag.
+# go mod edit -json reads the file and does not download or rewrite it.
+required_version() {
+  local primary="$1"
+  local unit="$2"
+  local dep_json path cons_json
+  REQ_VERSION=""
+  [ -f "$primary/go.mod" ] || return 0
+  [ "$primary" = "$unit" ] && return 0
+  [ -f "$unit/go.mod" ] || return 2
+  command -v "$GOCMD" >/dev/null 2>&1 || return 2
+  dep_json=$("$GOCMD" mod edit -json "$unit/go.mod") || return 2
+  path=$(printf '%s' "$dep_json" | "$JQ" -r '.Module.Path // empty')
+  [ -n "$path" ] || return 2
+  cons_json=$("$GOCMD" mod edit -json "$primary/go.mod") || return 2
+  REQ_VERSION=$(printf '%s' "$cons_json" | "$JQ" -r --arg p "$path" '[.Require[]? | select(.Path == $p) | .Version][0] // empty')
+  [ -n "$REQ_VERSION" ] || return 1
+  if ! printf '%s\n' "$REQ_VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+    return 3
+  fi
+  if printf '%s\n' "$REQ_VERSION" | grep -Eq -- '-[0-9]{14}-'; then
+    return 3
+  fi
+  return 0
+}
+
 # 0 when a published tag contains sha, 1 when none does, 2 when unverified.
 # Optional fourth argument requires that exact tag name (app/v1.2.0).
 # Local tags are not read, created, or deleted.

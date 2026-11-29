@@ -619,6 +619,7 @@ plan_dependency_ready() {
   local issue="$1"
   local dep="$2"
   TAG_READY_NAME=""
+  DEP_READY_SHA=""
   local override=",${RIVAAS_DEP_STATE:-},"
   case "$override" in
     *",${dep}=ready,"*) return 0 ;;
@@ -656,6 +657,7 @@ plan_dependency_ready() {
     return 2
   fi
   "$GIT" merge-base --is-ancestor "$sha" "$BASE_REMOTE_SHA" 2>/dev/null || return 1
+  DEP_READY_SHA=$sha
   if [ ! -f "${dep}/go.mod" ]; then
     return 0
   fi
@@ -664,29 +666,53 @@ plan_dependency_ready() {
   return "$code"
 }
 
+# Print "#N contrib" or "#N module/vX.Y.Z" from the consumer go.mod.
+# Return 1 when that dependency is not verified. The text has no status word.
 dependency_ref() {
   local issue="$1"
   local dep="$2"
-  local plan pr code
+  local primary="$3"
+  local plan pr sha token req_code tag_code
   plan=$(get_plan "$issue" "$dep" 2>/dev/null || true)
   pr=""
-  if [ -n "$plan" ]; then
-    pr=$(printf '%s' "$plan" | "$JQ" -r '.pr_number // empty')
+  [ -n "$plan" ] && pr=$(printf '%s' "$plan" | "$JQ" -r '.pr_number // empty')
+  if [ -z "$pr" ]; then
+    ui_warn "Dependency ${dep} has no pull request number, so it was left out of Depends on."
+    return 1
   fi
-  plan_dependency_ready "$issue" "$dep"
-  code=$?
-  if [ -n "$pr" ]; then
-    printf '#%s ' "$pr"
+  plan_dependency_ready "$issue" "$dep" || true
+  sha=${DEP_READY_SHA:-}
+  if [ "$dep" = contrib ]; then
+    printf '#%s contrib\n' "$pr"
+    [ -n "$sha" ] && return 0
+    ui_warn "Dependency #${pr} (contrib) is not merged on the published default branch. The pull request stays a draft until it is."
+    return 1
   fi
-  if [ "$code" -eq 0 ] && [ -n "${TAG_READY_NAME:-}" ]; then
-    printf '%s\n' "$TAG_READY_NAME"
-  elif [ "$code" -eq 0 ]; then
-    printf '%s merged\n' "$dep"
-  elif [ "$code" -eq 2 ]; then
-    printf '%s unverified\n' "$dep"
+  required_version "$primary" "$dep"
+  req_code=$?
+  if [ "$req_code" -ne 0 ] || [ -z "${REQ_VERSION:-}" ]; then
+    case "$req_code" in
+      1) ui_warn "${primary}/go.mod does not require ${dep}. Add it, then set Depends on to #${pr} ${dep}/<version> before marking the draft ready." ;;
+      3) ui_warn "${primary}/go.mod requires ${REQ_VERSION}, which is not a release tag. #${pr} was left out of Depends on." ;;
+      *) ui_warn "Could not read the required version of ${dep} from ${primary}/go.mod. #${pr} was left out of Depends on." ;;
+    esac
+    return 1
+  fi
+  token="${dep}/${REQ_VERSION}"
+  printf '#%s %s\n' "$pr" "$token"
+  if [ -z "$sha" ]; then
+    ui_warn "Dependency #${pr} is not merged on the published default branch. Keep this pull request a draft until ${token} is published."
+    return 1
+  fi
+  published_tag_contains "$dep" "$sha" "${BASE_REMOTE:-}" "$token"
+  tag_code=$?
+  [ "$tag_code" -eq 0 ] && return 0
+  if [ "$tag_code" -eq 2 ]; then
+    ui_warn "Could not verify published tag ${token}. #${pr} is not treated as released."
   else
-    printf '%s not released\n' "$dep"
+    ui_warn "Published tag ${token} is missing, or it does not contain the merge of #${pr}."
   fi
+  return 1
 }
 
 prepare_one_plan() {
@@ -2058,12 +2084,13 @@ cmd_create() {
     ui_warn "Issue #${issue} is not a confirmed single-module issue. This pull request will not close it."
   fi
 
-  local depends="None"
+  local depends="None" unresolved=0
   if [ -n "$plan" ]; then
-    local dep note=""
+    local dep note="" ref
     while IFS= read -r dep; do
       [ -z "$dep" ] && continue
-      note="${note}$(dependency_ref "$issue" "$dep"), "
+      ref=$(dependency_ref "$issue" "$dep" "$primary") || unresolved=1
+      [ -n "$ref" ] && note="${note}${ref}, "
     done < <(printf '%s' "$plan" | "$JQ" -r '.depends_on[]?')
     note=${note%, }
     [ -n "$note" ] && depends="$note"
@@ -2088,7 +2115,9 @@ cmd_create() {
   fi
 
   local draft=0
-  if [ -n "$plan" ] && must_draft "$issue" "$plan"; then
+  if [ "$unresolved" -eq 1 ]; then
+    draft=1
+  elif [ -n "$plan" ] && must_draft "$issue" "$plan"; then
     draft=1
   elif [ "${RIVAAS_DRAFT:-auto}" = yes ]; then
     draft=1
