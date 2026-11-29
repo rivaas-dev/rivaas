@@ -219,19 +219,78 @@ lookup_dep() {
   printf '%s\t%s\n' "$state" "$oid"
 }
 
-# 0 when primary/go.mod requires unit at version or newer. 1 when it does not. 2 when unread.
-consumer_requires() {
+# 0 and REQ_VERSION set. 1 missing require. 2 unreadable. 3 not a release tag.
+# go mod edit -json reads the file and does not download or rewrite it.
+required_version() {
   local primary="$1"
   local unit="$2"
-  local ver="$3"
-  local mod got
+  local dep_json path cons_json
+  REQ_VERSION=""
   [ -f "$primary/go.mod" ] || return 0
+  [ "$primary" = "$unit" ] && return 0
   [ -f "$unit/go.mod" ] || return 2
-  mod=$(awk '$1 == "module" { print $2; exit }' "$unit/go.mod")
-  [ -n "$mod" ] || return 2
-  got=$(awk -v m="$mod" '$1 == m { print $2; exit } $1 == "require" && $2 == m { print $3; exit }' "$primary/go.mod")
-  [ -n "$got" ] || return 1
-  [ "$(printf '%s\n%s\n' "$ver" "$got" | sort -V | head -1)" = "$ver" ]
+  command -v "$GOCMD" >/dev/null 2>&1 || return 2
+  dep_json=$("$GOCMD" mod edit -json "$unit/go.mod") || return 2
+  path=$(printf '%s' "$dep_json" | "$JQ" -r '.Module.Path // empty')
+  [ -n "$path" ] || return 2
+  cons_json=$("$GOCMD" mod edit -json "$primary/go.mod") || return 2
+  REQ_VERSION=$(printf '%s' "$cons_json" | "$JQ" -r --arg p "$path" '[.Require[]? | select(.Path == $p) | .Version][0] // empty')
+  [ -n "$REQ_VERSION" ] || return 1
+  if ! printf '%s\n' "$REQ_VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+    return 3
+  fi
+  if printf '%s\n' "$REQ_VERSION" | grep -Eq -- '-[0-9]{14}-'; then
+    return 3
+  fi
+  return 0
+}
+
+# 0 when every changed file belongs to want. 1 mismatch (DEP_BAD_SCOPE). 2 unreadable.
+dep_changed_scope() {
+  local num="$1"
+  local want="$2"
+  local merge="$3"
+  local raw file scope
+  DEP_BAD_SCOPE=""
+  [ -n "${POLICY_REPO:-}" ] || return 2
+  [ -n "$merge" ] || return 2
+  raw=$(mktemp)
+  if ! "$GH" api --paginate "repos/${POLICY_REPO}/pulls/${num}/files" >"$raw" 2>/dev/null; then
+    rm -f -- "$raw"
+    return 2
+  fi
+  if ! "$JQ" -e -s 'any(.[]; type == "array" and length > 0)' "$raw" >/dev/null 2>&1; then
+    rm -f -- "$raw"
+    return 2
+  fi
+  while IFS= read -r file; do
+    [ -n "$file" ] || continue
+    scope=$(scope_in_revs "$file" "$merge" "${BASE_REMOTE_SHA:-}")
+    if [ "$scope" != "$want" ]; then
+      DEP_BAD_SCOPE=$scope
+      rm -f -- "$raw"
+      return 1
+    fi
+  done < <("$JQ" -sr '.[] | .[] | .filename, (.previous_filename // empty) | select(. != null and . != "")' "$raw")
+  rm -f -- "$raw"
+  return 0
+}
+
+policy_repo() {
+  if [ -n "${GITHUB_REPOSITORY:-}" ]; then
+    printf '%s\n' "$GITHUB_REPOSITORY"
+    return 0
+  fi
+  local remote url slug
+  for remote in "${BASE_REMOTE:-}" upstream origin; do
+    [ -n "$remote" ] || continue
+    url=$("$GIT" remote get-url "$remote" 2>/dev/null || true)
+    slug=$(slug_from_url "$url" 2>/dev/null || true)
+    [ -n "$slug" ] || continue
+    printf '%s\n' "$slug"
+    return 0
+  done
+  return 1
 }
 
 note_dep() {
@@ -242,14 +301,36 @@ note_dep() {
   fi
 }
 
-# Each comma-separated clause is checked on its own. A tag-shaped word is not proof.
+# Each comma-separated clause is "#N module/v1.2.3" or "#N contrib".
 if [ -n "$depends" ] && [ "$depends_norm" != none ]; then
+  load_base_context "${GITHUB_BASE_REF:-${POLICY_BASE:-$(default_branch_name)}}"
+  POLICY_REPO=$(policy_repo || true)
+  pub_remote=${BASE_REMOTE:-origin}
   clause_text=${depends//,/$'\n'}
   while IFS= read -r clause; do
+    clause=$(printf '%s' "$clause" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
     [ -n "$clause" ] || continue
-    num=$(printf '%s\n' "$clause" | grep -Eo '#[0-9]+' | head -1 | tr -d '#')
-    [ -n "$num" ] || continue
-    tag=$(printf '%s\n' "$clause" | grep -Eo '[A-Za-z0-9_./-]+/v[0-9][A-Za-z0-9.]*' | head -1 || true)
+    if ! [[ "$clause" =~ ^#([0-9]+)[[:space:]]+([^[:space:]]+)$ ]]; then
+      note_dep "Depends on entry \"${clause}\" must look like #8 binding/v0.4.0 or #10 contrib."
+      continue
+    fi
+    num=${BASH_REMATCH[1]}
+    token=${BASH_REMATCH[2]}
+    scope=""
+    ver=""
+    if [ "$token" = contrib ]; then
+      scope=contrib
+    elif [[ "$token" =~ ^(.+)/v([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)$ ]]; then
+      scope=${BASH_REMATCH[1]}
+      ver=v${BASH_REMATCH[2]}
+      if printf '%s\n' "$ver" | grep -Eq -- '-[0-9]{14}-'; then
+        note_dep "Depends on #${num} uses ${ver}, which is not a module release tag."
+        continue
+      fi
+    else
+      note_dep "Depends on #${num} has invalid scope \"${token}\". Use a module tag or contrib."
+      continue
+    fi
     dep_line=$(lookup_dep "$num")
     state=${dep_line%%$'\t'*}
     merge=${dep_line#*$'\t'}
@@ -264,56 +345,59 @@ if [ -n "$depends" ] && [ "$depends_norm" != none ]; then
         continue
         ;;
     esac
-    if printf '%s\n' "$clause" | grep -Eq '(^|[^[:alnum:]_./-])contrib([^[:alnum:]_./-]|$)'; then
-      continue
-    fi
-    if [ -z "$tag" ]; then
-      note_dep "Depends on #${num} has no published module tag. Cite it as #${num} module/v1.2.3, or mark a contrib dependency."
-      continue
-    fi
-    if [ "$OFFLINE" -eq 1 ]; then
-      note_dep "Depends on ${tag} was not checked because tag lookup is offline."
-      continue
-    fi
-    unit=${tag%/*}
-    ver=${tag##*/}
     if [ -z "$merge" ]; then
-      note_dep "Depends on #${num} is merged, but its merge commit is unknown. ${tag} was not accepted."
+      note_dep "Depends on #${num} is merged, but its merge commit is unknown."
       continue
     fi
-    base_ref=${GITHUB_BASE_REF:-${POLICY_BASE:-main}}
     if [ -z "${BASE_REMOTE_SHA:-}" ]; then
-      BASE_REMOTE=origin
-      if ! "$GIT" cat-file -e "origin/${base_ref}^{commit}" 2>/dev/null; then
-        "$GIT" fetch --no-tags origin "$base_ref" >/dev/null 2>&1 || true
-      fi
-      BASE_REMOTE_SHA=$("$GIT" rev-parse "origin/${base_ref}" 2>/dev/null || true)
-    fi
-    if [ -z "${BASE_REMOTE_SHA:-}" ]; then
-      note_dep "Could not read the published default branch. ${tag} was not accepted."
+      note_dep "Could not read the published default branch. #${num} was not accepted."
       continue
     fi
     if ! "$GIT" cat-file -e "${merge}^{commit}" 2>/dev/null; then
-      "$GIT" fetch --no-tags origin "$merge" >/dev/null 2>&1 || true
+      "$GIT" fetch --no-tags "$pub_remote" "$merge" >/dev/null 2>&1 || true
     fi
-    published_tag_contains "$unit" "$merge" origin "$tag"
+    if ! "$GIT" merge-base --is-ancestor "$merge" "$BASE_REMOTE_SHA" 2>/dev/null; then
+      note_dep "The merge commit of #${num} is not on the published default branch."
+      continue
+    fi
+    dep_changed_scope "$num" "$scope" "$merge"
+    scope_code=$?
+    if [ "$scope_code" -eq 2 ]; then
+      note_dep "Could not read the files in #${num}. Its scope was not accepted."
+      continue
+    fi
+    if [ "$scope_code" -eq 1 ]; then
+      note_dep "Depends on #${num} says ${scope}, but the pull request changes ${DEP_BAD_SCOPE}."
+      continue
+    fi
+    [ "$scope" = contrib ] && continue
+    if [ "$OFFLINE" -eq 1 ]; then
+      note_dep "Depends on ${token} was not checked because tag lookup is offline."
+      continue
+    fi
+    published_tag_contains "$scope" "$merge" "$pub_remote" "$token"
     tag_code=$?
     if [ "$tag_code" -eq 2 ]; then
-      note_dep "Could not verify published tag ${tag}. It is not treated as released."
+      note_dep "Could not verify published tag ${token}. It is not treated as released."
       continue
     fi
     if [ "$tag_code" -ne 0 ]; then
-      note_dep "Published tag ${tag} does not contain the merge commit of #${num}."
+      note_dep "Published tag ${token} is not on ${pub_remote}, or it does not contain the merge commit of #${num}."
       continue
     fi
-    if [ -n "$primary" ] && [ "$primary" != "$unit" ]; then
-      consumer_requires "$primary" "$unit" "$ver"
+    if [ -n "$primary" ]; then
+      required_version "$primary" "$scope"
       req_code=$?
-      if [ "$req_code" -eq 1 ]; then
-        note_dep "${primary}/go.mod does not require ${unit} at ${ver} or newer."
-      elif [ "$req_code" -eq 2 ]; then
-        note_dep "Could not read the required version of ${unit} from ${primary}/go.mod."
-      fi
+      case "$req_code" in
+        0)
+          if [ -n "$REQ_VERSION" ] && [ "$REQ_VERSION" != "$ver" ]; then
+            note_dep "${primary}/go.mod requires ${scope} ${REQ_VERSION}, not ${ver}."
+          fi
+          ;;
+        1) note_dep "${primary}/go.mod does not require ${scope}." ;;
+        3) note_dep "${primary}/go.mod requires ${REQ_VERSION}, which cannot be checked as a release tag." ;;
+        *) note_dep "Could not read the required version of ${scope} from ${primary}/go.mod." ;;
+      esac
     fi
   done <<<"$clause_text"
 fi

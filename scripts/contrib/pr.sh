@@ -782,17 +782,6 @@ require_issue_hierarchy() {
   "$GH" issue create --help 2>&1 | grep -q -- '--parent' || die "This workflow needs gh 2.94.0 or newer for sub-issues. Upgrade gh, or follow the manual steps in CONTRIBUTING.md."
 }
 
-slug_from_url() {
-  local url="${1%.git}"
-  case "$url" in
-    git@github.com:*) url=${url#git@github.com:} ;;
-    https://github.com/*) url=${url#https://github.com/} ;;
-    ssh://git@github.com/*) url=${url#ssh://git@github.com/} ;;
-    *) return 1 ;;
-  esac
-  printf '%s\n' "$url"
-}
-
 remote_for_slug() {
   local want="$1"
   local remote url slug
@@ -913,7 +902,7 @@ record_subissue() {
   local expr='.sub_issue_url = $url | .sub_linked = $linked | .sub_pending = $pending'
   local -a args=(--arg url "${SUB_URL:-}" --argjson linked "${SUB_LINKED:-false}" --argjson pending "${SUB_PENDING:-false}")
   if [ -n "${SUB_NUMBER:-}" ]; then
-    expr="${expr} | .sub_issue = \$num"
+    expr="${expr} | .sub_issue = (if .sub_issue == null or .sub_issue == \"\" or (.sub_issue | tostring) == (\$num | tostring) then \$num else error(\"refusing to replace sub-issue \" + (.sub_issue | tostring) + \" with \" + (\$num | tostring)) end)"
     args+=(--argjson num "$SUB_NUMBER")
   fi
   patch_plan "$issue" "$id" "$expr" "${args[@]}"
@@ -965,7 +954,16 @@ ensure_subissue() {
   require_issue_hierarchy
   local repo mapped status fresh
   repo=$(github_repo) || die "No GitHub remote is available for sub-issues."
+  fresh=$(get_plan "$issue" "$unit" 2>/dev/null || true)
+  if [ -n "$fresh" ]; then
+    existing=$(printf '%s' "$fresh" | "$JQ" -r '.sub_issue // empty')
+    pending=$(printf '%s' "$fresh" | "$JQ" -r '.sub_pending // false')
+  fi
   if mapped=$(mapped_subissue "$unit"); then
+    if [ -n "$existing" ] && [ "$existing" != null ] && [ "$existing" != "$mapped" ]; then
+      state_unlock
+      die "Module ${unit} already uses sub-issue #${existing}. Refusing to replace it with #${mapped}."
+    fi
     bind_subissue "$parent" "$unit" "$repo" "$mapped" "$issue"
     status=$?
     state_unlock
@@ -975,11 +973,6 @@ ensure_subissue() {
       3) die "Issue #${mapped} belongs to another parent. It was not moved." ;;
       *) die "Issue #${mapped} was not found in ${repo}. Nothing was created." ;;
     esac
-  fi
-  fresh=$(get_plan "$issue" "$unit" 2>/dev/null || true)
-  if [ -n "$fresh" ]; then
-    existing=$(printf '%s' "$fresh" | "$JQ" -r '.sub_issue // empty')
-    pending=$(printf '%s' "$fresh" | "$JQ" -r '.sub_pending // false')
   fi
   if [ -n "$existing" ] && [ "$existing" != null ]; then
     if bind_subissue "$parent" "$unit" "$repo" "$existing" "$issue"; then
@@ -1898,12 +1891,29 @@ existing_pr_json() {
   "$GH" pr list --repo "$repo" --head "$head" --state all --json number,url,state,isDraft
 }
 
-# A parent may be closed only when this issue has one active module plan.
-single_module_issue() {
+# 0 when local plans and the GitHub sub-issue list both say this issue is single-module.
+# A failed lookup does not authorize closure. Historical references are not plans.
+parent_may_close() {
   local issue="$1"
-  local n
+  local n repo json total
   n=$(active_plan_ids "$issue" 2>/dev/null | grep -c . || true)
-  [ "$n" -le 1 ]
+  [ "$n" -le 1 ] || return 1
+  repo=$(github_repo 2>/dev/null) || return 1
+  json=$("$GH" issue view "$issue" --repo "$repo" --json subIssues,subIssuesSummary 2>/dev/null) || return 1
+  total=$(printf '%s' "$json" | "$JQ" -r 'if .subIssues.totalCount != null then .subIssues.totalCount elif .subIssuesSummary.total != null then .subIssuesSummary.total else empty end')
+  [ -n "$total" ] || return 1
+  [ "$total" -eq 0 ]
+}
+
+# True when the body would close this issue. GitHub accepts several keywords and reference forms.
+body_closes_issue() {
+  local issue="$1"
+  local file="$2"
+  local word='close[sd]?|fix(es|ed)?|resolve[sd]?'
+  grep -Eiq "(^|[^[:alnum:]_])(${word})[[:space:]]+#${issue}([^[:digit:]]|$)" "$file" && return 0
+  grep -Eiq "(^|[^[:alnum:]_])(${word})[[:space:]]+[^[:space:]]+#${issue}([^[:digit:]]|$)" "$file" && return 0
+  grep -Eiq "(^|[^[:alnum:]_])(${word})[[:space:]]+https?://github.com/[^[:space:]]+/issues/${issue}([^[:digit:]]|$)" "$file" && return 0
+  return 1
 }
 
 must_draft() {
@@ -2038,14 +2048,14 @@ cmd_create() {
     if [ "${RIVAAS_CLOSE_SUB:-}" = 1 ] || { [ "${RIVAAS_NONINTERACTIVE:-}" != 1 ] && confirm_default_no "Does this pull request fully complete sub-issue #${sub_issue}?"; }; then
       close_direct=1
     fi
-  elif single_module_issue "$issue"; then
+  elif parent_may_close "$issue"; then
     sub_issue=""
     if [ "${RIVAAS_CLOSE_PARENT:-}" = 1 ] || { [ "${RIVAAS_NONINTERACTIVE:-}" != 1 ] && confirm_default_no "Does this pull request fully resolve issue #${issue}?"; }; then
       close_direct=1
     fi
   else
     sub_issue=""
-    ui_warn "Issue #${issue} has more than one module plan. This pull request will not close it."
+    ui_warn "Issue #${issue} is not a confirmed single-module issue. This pull request will not close it."
   fi
 
   local depends="None"
@@ -2073,10 +2083,8 @@ cmd_create() {
       printf '%s\n' "$edited" >"$body_file"
     fi
   fi
-  if [ "$close_direct" != 1 ] || [ -n "$sub_issue" ]; then
-    local scrubbed
-    scrubbed=$(sed -E "s/(Fixes|Closes|Resolves) #${issue}\\b/Refs #${issue}/g" "$body_file")
-    printf '%s\n' "$scrubbed" >"$body_file"
+  if { [ "$close_direct" != 1 ] || [ -n "$sub_issue" ]; } && body_closes_issue "$issue" "$body_file"; then
+    die "This pull request would close #${issue}. Use Refs #${issue}. A parent with more than one module stays open."
   fi
 
   local draft=0

@@ -743,6 +743,17 @@ slugify() {
   printf '%s\n' "$s" | cut -c1-40
 }
 
+slug_from_url() {
+  local url="${1%.git}"
+  case "$url" in
+    git@github.com:*) url=${url#git@github.com:} ;;
+    https://github.com/*) url=${url#https://github.com/} ;;
+    ssh://git@github.com/*) url=${url#ssh://git@github.com/} ;;
+    *) return 1 ;;
+  esac
+  printf '%s\n' "$url"
+}
+
 default_branch_name() {
   local b
   b=$("$GIT" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || true)
@@ -862,7 +873,9 @@ published_tag_contains() {
     [ -n "$commit" ] || continue
     if ! "$GIT" cat-file -e "${commit}^{commit}" 2>/dev/null; then
       "$GIT" fetch --no-tags "$remote" "refs/tags/${name}" >/dev/null 2>&1 || return 2
-      commit=FETCH_HEAD
+      local fetched
+      fetched=$("$GIT" rev-parse "FETCH_HEAD^{commit}" 2>/dev/null) || return 2
+      [ "$fetched" = "$commit" ] || return 2
     fi
     if "$GIT" merge-base --is-ancestor "$sha" "${commit}^{commit}" 2>/dev/null; then
       TAG_READY_NAME=$name
