@@ -113,11 +113,11 @@ Create compares the branch with the default branch, refuses to open a second pul
 
 A single-module issue does not get a sub-issue. The branch is named `router/123-add-configurable-timeout`. The pull request says `Refs #123` unless you confirm that this pull request finishes the whole issue, in which case it may say `Closes #123`.
 
-When the issue needs more than one module, prepare creates one GitHub sub-issue per module before it names the branches. This needs `gh` 2.94.0 or newer, which is what `nix run .#pr` provides. The branch uses the sub-issue number: `binding/6-expose-binding-helpers` and `app/7-add-generic-bind-methods`. Each pull request says `Refs #123` for the parent. It says `Closes #6` only when you confirm that it finishes that sub-issue. It never closes the parent. If linking a sub-issue fails, the issue number is still saved. Run prepare again to retry the link. A second issue is not created.
+When the issue needs more than one module, prepare creates one GitHub sub-issue per module before it names the branches. This needs `gh` 2.94.0 or newer, which is what `nix run .#pr` provides. The branch uses the sub-issue number: `binding/6-expose-binding-helpers` and `app/7-add-generic-bind-methods`. Each pull request says `Refs #123` for the parent. It says `Closes #6` only when you confirm that it finishes that sub-issue. It never closes the parent. If a create does not record a number, prepare stops and does not create another issue. If the issue does exist, rerun with `RIVAAS_SUBISSUE_MAP=binding=6`. The mapped issue must belong to this repository and this parent. An issue that already has a different parent is not moved.
 
 Prepare lists existing plans as well as modules with uncommitted changes, so a blocked module can be resumed after its dependency is released. An issue that later needs a second module can attach a sub-issue to the plan that already has a branch. The branch is not renamed, and an open pull request is not edited. Check that the existing pull request does not use `Fixes` or `Closes` on the parent.
 
-A dependency line should name the pull request and, for a Go module, the published tag: `#8 binding/v0.4.0`. A closed pull request that was not merged does not satisfy that dependency. `contrib` needs no tag. The change has to be on the remote default branch.
+A dependency line should name the pull request and, for a Go module, the published tag: `#8 binding/v0.4.0`. A closed pull request that was not merged does not satisfy that dependency. `contrib` needs no tag. The change has to be on the remote default branch, and the tag has to be on that remote now. A tag that only exists on your machine, or a tag that was deleted, does not count. The policy check looks at each dependency on its own. It can see that the pull request was merged, that the named tag exists on the remote and contains that merge, and that the consumer `go.mod` requires that version or a newer one. It does not close the parent issue, and it does not decide that the whole feature is done. A maintainer still does that.
 
 An issue that starts with one module and later needs another keeps the existing branch. Prepare explains that, and it does not rename the branch or edit an open pull request. Check that the existing pull request does not use `Fixes` or `Closes` on the parent.
 
@@ -151,7 +151,7 @@ Adopting records that work. It does not make a replacement commit or a second pu
 
 ## Manual workflow
 
-You can do the same work with Git, Go, and GitHub. Fork the repository if you do not have write access, then clone your fork.
+You can do the same work with Git, Go, and GitHub. Fork the repository if you do not have write access, then clone your fork. `pr create` pushes to the remote that matches your fork and opens the pull request on the upstream repository. If those remotes are ambiguous, it stops instead of guessing.
 
 ### Branch
 

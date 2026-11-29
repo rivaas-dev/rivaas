@@ -624,7 +624,7 @@ ensure_state_file() {
 # ---- module dependency graph ----
 
 declare -gA RIVAAS_MODPATH=()
-declare -gA RIVAAS_FETCHED=()
+declare -gA RIVAAS_LS_REMOTE=()
 GOCMD="${GO:-go}"
 TSORT="${TSORT:-tsort}"
 
@@ -641,7 +641,7 @@ scope_in_revs() {
   }
   while [ -n "$dir" ] && [ "$dir" != "." ] && [ "$dir" != "/" ]; do
     if ! is_auxiliary_dir "$dir"; then
-      if [ -f "$dir/go.mod" ]; then
+      if [ "$#" -eq 0 ] && [ -f "$dir/go.mod" ]; then
         printf '%s\n' "$dir"
         return 0
       fi
@@ -809,39 +809,67 @@ base_sha_for() {
   return 1
 }
 
-# Published module tags for one remote, cached for this process.
-# Return 0 when a remote tag contains sha, 1 when none does, 2 when unverified.
-# A local-only tag is ignored. Local tags are not created or deleted.
+# One ls-remote snapshot per remote for this process. Nothing is written under refs/.
+remote_tag_list() {
+  local remote="$1"
+  if [ -n "${RIVAAS_LS_REMOTE[$remote]:-}" ] && [ -f "${RIVAAS_LS_REMOTE[$remote]}" ]; then
+    printf '%s\n' "${RIVAAS_LS_REMOTE[$remote]}"
+    return 0
+  fi
+  local file
+  file=$(mktemp)
+  if ! "$GIT" ls-remote --tags "$remote" >"$file"; then
+    rm -f -- "$file"
+    return 1
+  fi
+  RIVAAS_LS_REMOTE["$remote"]=$file
+  printf '%s\n' "$file"
+}
+
+# 0 when a published tag contains sha, 1 when none does, 2 when unverified.
+# Optional fourth argument requires that exact tag name (app/v1.2.0).
+# Local tags are not read, created, or deleted.
 published_tag_contains() {
   local unit="$1"
   local sha="$2"
   local remote="${3:-${BASE_REMOTE:-}}"
+  local want="${4:-}"
   TAG_READY_NAME=""
-  [ -n "$sha" ] || return 2
-  [ -n "$remote" ] || return 2
-  if ! "$GIT" cat-file -e "${sha}^{commit}" 2>/dev/null; then
-    return 2
-  fi
-  if [ -z "${BASE_REMOTE_SHA:-}" ]; then
-    return 2
-  fi
+  [ -n "$sha" ] && [ -n "$remote" ] || return 2
+  "$GIT" cat-file -e "${sha}^{commit}" 2>/dev/null || return 2
+  [ -n "${BASE_REMOTE_SHA:-}" ] || return 2
   "$GIT" merge-base --is-ancestor "$sha" "$BASE_REMOTE_SHA" 2>/dev/null || return 1
-  local key="tags:${remote}:${unit}"
-  if [ "${RIVAAS_FETCHED[$key]:-}" != 1 ]; then
-    if ! "$GIT" fetch --no-tags "$remote" "+refs/tags/${unit}/v*:refs/rivaas/verify/${unit}/v*" >/dev/null 2>&1; then
-      return 2
-    fi
-    RIVAAS_FETCHED["$key"]=1
+  local list names name commit
+  list=$(remote_tag_list "$remote") || return 2
+  if [ -n "$want" ]; then
+    names=$want
+  else
+    names=$(awk -F'\t' -v prefix="refs/tags/${unit}/v" '
+      index($2, prefix) == 1 {
+        sub(/\^\{\}$/, "", $2)
+        sub(/^refs\/tags\//, "", $2)
+        print $2
+      }
+    ' "$list" | sort -u | sort -V)
   fi
-  local ref name
-  while IFS= read -r ref; do
-    [ -n "$ref" ] || continue
-    if "$GIT" merge-base --is-ancestor "$sha" "${ref}^{commit}" 2>/dev/null; then
-      name=${ref#refs/rivaas/verify/}
+  while IFS= read -r name; do
+    [ -n "$name" ] || continue
+    [[ "$name" == "$unit"/v* ]] || continue
+    commit=$(awk -F'\t' -v peeled="refs/tags/${name}^{}" '$2 == peeled { print $1; exit }' "$list")
+    if [ -z "$commit" ]; then
+      commit=$(awk -F'\t' -v plain="refs/tags/${name}" '$2 == plain { print $1; exit }' "$list")
+    fi
+    [ -n "$commit" ] || continue
+    if ! "$GIT" cat-file -e "${commit}^{commit}" 2>/dev/null; then
+      "$GIT" fetch --no-tags "$remote" "refs/tags/${name}" >/dev/null 2>&1 || return 2
+      commit=FETCH_HEAD
+    fi
+    if "$GIT" merge-base --is-ancestor "$sha" "${commit}^{commit}" 2>/dev/null; then
       TAG_READY_NAME=$name
       return 0
     fi
-  done < <("$GIT" for-each-ref --format='%(refname)' "refs/rivaas/verify/${unit}")
+    [ -z "$want" ] || return 1
+  done <<<"$names"
   return 1
 }
 

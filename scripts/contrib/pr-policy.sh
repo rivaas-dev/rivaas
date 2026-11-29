@@ -194,51 +194,128 @@ depends=$(field_value "Depends on")
 depends=$(printf '%s' "$depends" | sed 's/[[:space:]]*$//')
 depends_norm=$(printf '%s' "$depends" | tr '[:upper:]' '[:lower:]')
 
+# Print "STATE<TAB>merge-sha". A function-local assignment would not survive the return.
 lookup_dep() {
   local num="$1"
   if [ -n "${DEP_STATE[$num]:-}" ]; then
-    printf '%s\n' "${DEP_STATE[$num]}"
+    printf '%s\t\n' "${DEP_STATE[$num]}"
     return 0
   fi
   if [ "$OFFLINE" -eq 1 ]; then
-    printf '%s\n' UNKNOWN
+    printf '%s\t\n' UNKNOWN
     return 0
   fi
-  local raw
-  if ! raw=$("$GH" pr view "$num" --json state,isDraft --jq 'if .isDraft then "DRAFT" else .state end' 2>/dev/null); then
-    printf '%s\n' UNKNOWN
+  local raw oid state
+  local -a repo_flag=()
+  if [ -n "${GITHUB_REPOSITORY:-}" ]; then
+    repo_flag=(--repo "$GITHUB_REPOSITORY")
+  fi
+  if ! raw=$("$GH" pr view "$num" "${repo_flag[@]}" --json state,isDraft,mergeCommit 2>/dev/null); then
+    printf '%s\t\n' UNKNOWN
     return 0
   fi
-  printf '%s\n' "$raw"
+  oid=$(printf '%s' "$raw" | "$JQ" -r '.mergeCommit.oid // empty')
+  state=$(printf '%s' "$raw" | "$JQ" -r 'if .isDraft then "DRAFT" else .state end')
+  printf '%s\t%s\n' "$state" "$oid"
 }
 
+# 0 when primary/go.mod requires unit at version or newer. 1 when it does not. 2 when unread.
+consumer_requires() {
+  local primary="$1"
+  local unit="$2"
+  local ver="$3"
+  local mod got
+  [ -f "$primary/go.mod" ] || return 0
+  [ -f "$unit/go.mod" ] || return 2
+  mod=$(awk '$1 == "module" { print $2; exit }' "$unit/go.mod")
+  [ -n "$mod" ] || return 2
+  got=$(awk -v m="$mod" '$1 == m { print $2; exit } $1 == "require" && $2 == m { print $3; exit }' "$primary/go.mod")
+  [ -n "$got" ] || return 1
+  [ "$(printf '%s\n%s\n' "$ver" "$got" | sort -V | head -1)" = "$ver" ]
+}
+
+note_dep() {
+  if [ "$DRAFT" = true ]; then
+    policy_warn "$*"
+  else
+    policy_error "$*"
+  fi
+}
+
+# Each comma-separated clause is checked on its own. A tag-shaped word is not proof.
 if [ -n "$depends" ] && [ "$depends_norm" != none ]; then
-  while read -r num; do
-    [ -z "$num" ] && continue
-    state=$(lookup_dep "$num")
+  clause_text=${depends//,/$'\n'}
+  while IFS= read -r clause; do
+    [ -n "$clause" ] || continue
+    num=$(printf '%s\n' "$clause" | grep -Eo '#[0-9]+' | head -1 | tr -d '#')
+    [ -n "$num" ] || continue
+    tag=$(printf '%s\n' "$clause" | grep -Eo '[A-Za-z0-9_./-]+/v[0-9][A-Za-z0-9.]*' | head -1 || true)
+    dep_line=$(lookup_dep "$num")
+    state=${dep_line%%$'\t'*}
+    merge=${dep_line#*$'\t'}
     case "$state" in
       MERGED) ;;
       OPEN|DRAFT|CLOSED)
-        if [ "$DRAFT" = true ]; then
-          policy_warn "Depends on #${num}, which is ${state}. A closed pull request is not merged. This draft is not merge-ready."
-        else
-          policy_error "Depends on #${num}, which is ${state}. A closed pull request is not merged. Keep this pull request in draft until the dependency is merged and released."
-        fi
+        note_dep "Depends on #${num}, which is ${state}. A closed pull request is not merged."
+        continue
         ;;
       *)
-        if [ "$DRAFT" = true ]; then
-          policy_warn "Could not verify dependency #${num}. It is not treated as satisfied."
-        else
-          policy_error "Could not verify dependency #${num}. Refusing to treat it as satisfied."
-        fi
+        note_dep "Could not verify dependency #${num}. It is not treated as satisfied."
+        continue
         ;;
     esac
-  done < <(printf '%s\n' "$depends" | grep -Eo '#[0-9]+' | tr -d '#' | sort -u)
-  if printf '%s\n' "$depends" | grep -Eq '[A-Za-z0-9_./-]+/v[0-9]'; then
-    :
-  elif [ "$DRAFT" != true ] && printf '%s\n' "$depends" | grep -Eq 'not released|unverified'; then
-    policy_error "Depends on names a module that is not released. Cite the merged pull request and the published module tag, for example #8 binding/v0.4.0."
-  fi
+    if printf '%s\n' "$clause" | grep -Eq '(^|[^[:alnum:]_./-])contrib([^[:alnum:]_./-]|$)'; then
+      continue
+    fi
+    if [ -z "$tag" ]; then
+      note_dep "Depends on #${num} has no published module tag. Cite it as #${num} module/v1.2.3, or mark a contrib dependency."
+      continue
+    fi
+    if [ "$OFFLINE" -eq 1 ]; then
+      note_dep "Depends on ${tag} was not checked because tag lookup is offline."
+      continue
+    fi
+    unit=${tag%/*}
+    ver=${tag##*/}
+    if [ -z "$merge" ]; then
+      note_dep "Depends on #${num} is merged, but its merge commit is unknown. ${tag} was not accepted."
+      continue
+    fi
+    base_ref=${GITHUB_BASE_REF:-${POLICY_BASE:-main}}
+    if [ -z "${BASE_REMOTE_SHA:-}" ]; then
+      BASE_REMOTE=origin
+      if ! "$GIT" cat-file -e "origin/${base_ref}^{commit}" 2>/dev/null; then
+        "$GIT" fetch --no-tags origin "$base_ref" >/dev/null 2>&1 || true
+      fi
+      BASE_REMOTE_SHA=$("$GIT" rev-parse "origin/${base_ref}" 2>/dev/null || true)
+    fi
+    if [ -z "${BASE_REMOTE_SHA:-}" ]; then
+      note_dep "Could not read the published default branch. ${tag} was not accepted."
+      continue
+    fi
+    if ! "$GIT" cat-file -e "${merge}^{commit}" 2>/dev/null; then
+      "$GIT" fetch --no-tags origin "$merge" >/dev/null 2>&1 || true
+    fi
+    published_tag_contains "$unit" "$merge" origin "$tag"
+    tag_code=$?
+    if [ "$tag_code" -eq 2 ]; then
+      note_dep "Could not verify published tag ${tag}. It is not treated as released."
+      continue
+    fi
+    if [ "$tag_code" -ne 0 ]; then
+      note_dep "Published tag ${tag} does not contain the merge commit of #${num}."
+      continue
+    fi
+    if [ -n "$primary" ] && [ "$primary" != "$unit" ]; then
+      consumer_requires "$primary" "$unit" "$ver"
+      req_code=$?
+      if [ "$req_code" -eq 1 ]; then
+        note_dep "${primary}/go.mod does not require ${unit} at ${ver} or newer."
+      elif [ "$req_code" -eq 2 ]; then
+        note_dep "Could not read the required version of ${unit} from ${primary}/go.mod."
+      fi
+    fi
+  done <<<"$clause_text"
 fi
 
 declare -A scopes_hit=()

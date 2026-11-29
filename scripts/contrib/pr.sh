@@ -15,26 +15,14 @@ STATE_LOCK_DEPTH=0
 state_lock() {
   STATE_LOCK_DEPTH=$((STATE_LOCK_DEPTH + 1))
   [ "$STATE_LOCK_DEPTH" -eq 1 ] || return 0
-  local dir lock pid i missing
+  local dir lock pid i
   dir=$(dirname -- "$(state_file)")
   mkdir -p -- "$dir"
   lock="$dir/pr-state.lockdir"
   i=0
   while ! mkdir -- "$lock" 2>/dev/null; do
     pid=$(cat "$lock/pid" 2>/dev/null || true)
-    if [ -z "$pid" ]; then
-      # The owner may still be writing the pid. Do not steal on the first look.
-      missing=$((${missing:-0} + 1))
-      if [ "$missing" -lt 5 ]; then
-        sleep 0.1
-        continue
-      fi
-      rm -rf -- "$lock"
-      missing=0
-      continue
-    fi
-    missing=0
-    if ! kill -0 "$pid" 2>/dev/null; then
+    if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
       rm -rf -- "$lock"
       continue
     fi
@@ -156,8 +144,9 @@ read_issue() {
     return 0
   fi
   require_gh
-  local json
-  if ! json=$("$GH" issue view "$number" --json number,title,state,url); then
+  local json repo
+  repo=$(github_repo) || die "No GitHub remote is available to read issue #${number}."
+  if ! json=$("$GH" issue view "$number" --repo "$repo" --json number,title,state,url); then
     die "Could not read issue #${number}. Check the number and 'gh auth status'."
   fi
   ISSUE_TITLE=$(printf '%s' "$json" | "$JQ" -r '.title')
@@ -568,6 +557,18 @@ upsert_plan() {
     || die "Could not update local pull request state."
 }
 
+# Change only the named fields on an existing plan.
+patch_plan() {
+  local issue="$1"
+  local id="$2"
+  local expr="$3"
+  shift 3
+  local filter
+  filter="${state_normalize}"$'\n.issues[$issue].plans |= map(if .id == $id then ('"$expr"$') else . end) | .issues[$issue] |= normalize_issue'
+  write_state --arg issue "$issue" --arg id "$id" "$@" "$filter" \
+    || die "Could not update local pull request state."
+}
+
 get_plan() {
   local issue="$1"
   local id="$2"
@@ -781,55 +782,93 @@ require_issue_hierarchy() {
   "$GH" issue create --help 2>&1 | grep -q -- '--parent' || die "This workflow needs gh 2.94.0 or newer for sub-issues. Upgrade gh, or follow the manual steps in CONTRIBUTING.md."
 }
 
-github_repo() {
-  if [ -n "${GH_REPO_SLUG:-}" ]; then
-    printf '%s\n' "$GH_REPO_SLUG"
-    return 0
-  fi
-  local remote url
-  for remote in "${BASE_REMOTE:-}" origin; do
+slug_from_url() {
+  local url="${1%.git}"
+  case "$url" in
+    git@github.com:*) url=${url#git@github.com:} ;;
+    https://github.com/*) url=${url#https://github.com/} ;;
+    ssh://git@github.com/*) url=${url#ssh://git@github.com/} ;;
+    *) return 1 ;;
+  esac
+  printf '%s\n' "$url"
+}
+
+remote_for_slug() {
+  local want="$1"
+  local remote url slug
+  while IFS= read -r remote; do
     [ -n "$remote" ] || continue
     url=$("$GIT" remote get-url "$remote" 2>/dev/null || true)
-    [ -n "$url" ] || continue
-    url=${url%.git}
-    case "$url" in
-      git@github.com:*) url=${url#git@github.com:} ;;
-      https://github.com/*) url=${url#https://github.com/} ;;
-      ssh://git@github.com/*) url=${url#ssh://git@github.com/} ;;
-      *) continue ;;
-    esac
-    GH_REPO_SLUG=$url
-    printf '%s\n' "$GH_REPO_SLUG"
+    slug=$(slug_from_url "$url" 2>/dev/null || true)
+    [ "$slug" = "$want" ] || continue
+    printf '%s\n' "$remote"
     return 0
-  done
+  done < <("$GIT" remote)
   return 1
+}
+
+# GH_REPO is the upstream GitHub repository. PUSH_REMOTE is where this checkout pushes.
+# A fork sets PUSH_FORK_OWNER so the pull request head is owner:branch.
+resolve_github() {
+  [ -n "${GH_REPO:-}" ] && [ -n "${PUSH_REMOTE:-}" ] && return 0
+  local json fork parent
+  if json=$("$GH" repo view --json nameWithOwner,parent 2>/dev/null); then
+    fork=$(printf '%s' "$json" | "$JQ" -r '.nameWithOwner // empty')
+    parent=$(printf '%s' "$json" | "$JQ" -r '.parent.nameWithOwner // empty')
+    if [ -n "$parent" ]; then
+      GH_REPO=$parent
+      PUSH_FORK_OWNER=${fork%%/*}
+      PUSH_REMOTE=$(remote_for_slug "$fork") || die "No git remote matches the fork ${fork}."
+    elif [ -n "$fork" ]; then
+      GH_REPO=$fork
+      PUSH_FORK_OWNER=""
+      PUSH_REMOTE=$(remote_for_slug "$fork") || die "No git remote matches ${fork}."
+    fi
+  fi
+  if [ -z "${GH_REPO:-}" ]; then
+    local remote url
+    for remote in "${BASE_REMOTE:-}" origin; do
+      [ -n "$remote" ] || continue
+      url=$("$GIT" remote get-url "$remote" 2>/dev/null || true)
+      GH_REPO=$(slug_from_url "$url" 2>/dev/null || true)
+      [ -n "$GH_REPO" ] || continue
+      PUSH_REMOTE=$remote
+      PUSH_FORK_OWNER=""
+      break
+    done
+  fi
+  [ -n "${GH_REPO:-}" ] && [ -n "${PUSH_REMOTE:-}" ]
+}
+
+github_repo() {
+  resolve_github || return 1
+  printf '%s\n' "$GH_REPO"
+}
+
+pr_head_ref() {
+  local branch="$1"
+  resolve_github || return 1
+  if [ -n "${PUSH_FORK_OWNER:-}" ]; then
+    printf '%s:%s\n' "$PUSH_FORK_OWNER" "$branch"
+  else
+    printf '%s\n' "$branch"
+  fi
 }
 
 # One compact JSON object per sub-issue. A failed lookup is an error, not an empty list.
 list_subissues() {
   local parent="$1"
   local repo="$2"
-  local json nodes total raw num
-  if ! json=$("$GH" issue view "$parent" --repo "$repo" --json subIssues); then
+  local raw status
+  raw=$(mktemp)
+  if ! "$GH" api --paginate "repos/${repo}/issues/${parent}/sub_issues" >"$raw"; then
+    rm -f -- "$raw"
     return 1
   fi
-  nodes=$(printf '%s' "$json" | "$JQ" '.subIssues.nodes | length') || return 1
-  total=$(printf '%s' "$json" | "$JQ" '.subIssues.totalCount') || return 1
-  if [ "$nodes" -lt "$total" ]; then
-    raw=$(mktemp)
-    if ! "$GH" api --paginate "repos/${repo}/issues/${parent}/sub_issues" >"$raw"; then
-      rm -f -- "$raw"
-      return 1
-    fi
-    "$JQ" -sc '.[] | .[] | {number, title, url: .html_url, body}' "$raw"
-    local status=$?
-    rm -f -- "$raw"
-    return "$status"
-  fi
-  while IFS= read -r num; do
-    [ -n "$num" ] || continue
-    "$GH" issue view "$num" --repo "$repo" --json number,title,url,body | "$JQ" -ce '{number,title,url,body}' || return 1
-  done < <(printf '%s' "$json" | "$JQ" -r '.subIssues.nodes[].number')
+  "$JQ" -sc '.[] | .[] | {number, title, url: .html_url, body}' "$raw"
+  status=$?
+  rm -f -- "$raw"
+  return "$status"
 }
 
 mapped_subissue() {
@@ -868,28 +907,48 @@ confirm_subissue_link() {
   [ "$got" = "$parent" ]
 }
 
-save_subissue_state() {
+record_subissue() {
   local issue="$1"
-  local unit="$2"
-  local modules_json="$3"
-  local branch="$4"
-  local depends_json="$5"
-  local description="$6"
-  local plan
-  plan=$(make_plan_json "$unit" "$modules_json" "$branch" "" "$depends_json" "$description" false "")
-  plan=$(printf '%s' "$plan" | "$JQ" \
-    --argjson num "${SUB_NUMBER:-null}" \
-    --arg url "${SUB_URL:-}" \
-    --argjson linked "${SUB_LINKED:-false}" \
-    --argjson pending "${SUB_PENDING:-false}" \
-    '.sub_issue = (if $num == null then null else $num end)
-     | .sub_issue_url = $url
-     | .sub_linked = $linked
-     | .sub_pending = $pending')
-  if [ "${SUB_NUMBER:-null}" = null ] || [ -z "${SUB_NUMBER:-}" ]; then
-    plan=$(printf '%s' "$plan" | "$JQ" 'del(.sub_issue)')
+  local id="$2"
+  local expr='.sub_issue_url = $url | .sub_linked = $linked | .sub_pending = $pending'
+  local -a args=(--arg url "${SUB_URL:-}" --argjson linked "${SUB_LINKED:-false}" --argjson pending "${SUB_PENDING:-false}")
+  if [ -n "${SUB_NUMBER:-}" ]; then
+    expr="${expr} | .sub_issue = \$num"
+    args+=(--argjson num "$SUB_NUMBER")
   fi
-  upsert_plan "$issue" "$plan"
+  patch_plan "$issue" "$id" "$expr" "${args[@]}"
+}
+
+# 0 recorded, 1 not found, 2 wrong scope, 3 another parent.
+bind_subissue() {
+  local parent="$1"
+  local unit="$2"
+  local repo="$3"
+  local number="$4"
+  local issue="$5"
+  local json title body url parent_num
+  json=$("$GH" issue view "$number" --repo "$repo" --json title,body,url,parent 2>/dev/null) || return 1
+  title=$(printf '%s' "$json" | "$JQ" -r '.title')
+  body=$(printf '%s' "$json" | "$JQ" -r '.body // ""')
+  url=$(printf '%s' "$json" | "$JQ" -r '.url')
+  parent_num=$(printf '%s' "$json" | "$JQ" -r '.parent.number // empty')
+  if ! printf '%s\n' "$body" | grep -Fxq "$(scope_marker "$unit")" && [[ "$title" != "$unit: "* ]]; then
+    return 2
+  fi
+  if [ -n "$parent_num" ] && [ "$parent_num" != "$parent" ]; then
+    return 3
+  fi
+  SUB_NUMBER=$number
+  SUB_URL=$url
+  SUB_PENDING=false
+  SUB_LINKED=false
+  if [ "$parent_num" = "$parent" ] || confirm_subissue_link "$parent" "$number" "$repo"; then
+    SUB_LINKED=true
+  else
+    ui_warn "Issue #${number} for ${unit} is saved. Linking it under #${parent} failed. Another issue was not created."
+  fi
+  record_subissue "$issue" "$unit"
+  return 0
 }
 
 ensure_subissue() {
@@ -897,58 +956,49 @@ ensure_subissue() {
   local unit="$2"
   local description="$3"
   local issue="$4"
-  local modules_json="$5"
-  local branch="$6"
-  local depends_json="$7"
-  local existing="${8:-}"
-  local existing_url="${9:-}"
-  local existing_linked="${10:-false}"
-  local pending="${11:-false}"
+  local existing="" pending=false
   SUB_NUMBER=""
   SUB_URL=""
   SUB_LINKED=false
   SUB_PENDING=false
   state_lock
   require_issue_hierarchy
-  local repo
-  repo=$(github_repo) || die "No GitHub remote is available for sub-issues. A non-GitHub origin is not used as a fallback."
+  local repo mapped status fresh
+  repo=$(github_repo) || die "No GitHub remote is available for sub-issues."
+  if mapped=$(mapped_subissue "$unit"); then
+    bind_subissue "$parent" "$unit" "$repo" "$mapped" "$issue"
+    status=$?
+    state_unlock
+    case "$status" in
+      0) return 0 ;;
+      2) die "Issue #${mapped} is not the ${unit} sub-issue. Nothing was created." ;;
+      3) die "Issue #${mapped} belongs to another parent. It was not moved." ;;
+      *) die "Issue #${mapped} was not found in ${repo}. Nothing was created." ;;
+    esac
+  fi
+  fresh=$(get_plan "$issue" "$unit" 2>/dev/null || true)
+  if [ -n "$fresh" ]; then
+    existing=$(printf '%s' "$fresh" | "$JQ" -r '.sub_issue // empty')
+    pending=$(printf '%s' "$fresh" | "$JQ" -r '.sub_pending // false')
+  fi
   if [ -n "$existing" ] && [ "$existing" != null ]; then
-    SUB_NUMBER=$existing
-    SUB_URL=$existing_url
-    if [ "$existing_linked" = true ]; then
-      SUB_LINKED=true
+    if bind_subissue "$parent" "$unit" "$repo" "$existing" "$issue"; then
       state_unlock
       return 0
     fi
-    if confirm_subissue_link "$parent" "$existing" "$repo"; then
-      SUB_LINKED=true
-      ui_info "Linked existing sub-issue #${existing} under #${parent}."
-    else
-      ui_warn "Sub-issue #${existing} for ${unit} is recorded. Linking it under #${parent} failed. Retry prepare. A new issue was not created."
-    fi
-    save_subissue_state "$issue" "$unit" "$modules_json" "$branch" "$depends_json" "$description"
+    SUB_NUMBER=$existing
+    SUB_PENDING=false
+    SUB_LINKED=false
+    record_subissue "$issue" "$unit"
     state_unlock
+    ui_warn "Sub-issue #${existing} for ${unit} is recorded. It could not be confirmed under #${parent}. A new issue was not created."
     return 0
   fi
   if [ "$pending" = true ]; then
     die "A previous sub-issue create for ${unit} did not record a number. It was not retried. Set RIVAAS_SUBISSUE_MAP=${unit}=<number> if the issue exists."
   fi
-  local mapped=""
-  if mapped=$(mapped_subissue "$unit"); then
-    SUB_NUMBER=$mapped
-    SUB_PENDING=false
-    if confirm_subissue_link "$parent" "$mapped" "$repo"; then
-      SUB_LINKED=true
-    else
-      ui_warn "Using sub-issue #${mapped} for ${unit}. Linking it under #${parent} did not succeed."
-    fi
-    save_subissue_state "$issue" "$unit" "$modules_json" "$branch" "$depends_json" "$description"
-    state_unlock
-    return 0
-  fi
   local -a strong=() weak=()
-  local row num title url body rest
-  local list
+  local row num title url body rest list
   list=$(mktemp)
   if ! list_subissues "$parent" "$repo" >"$list"; then
     rm -f -- "$list"
@@ -961,9 +1011,9 @@ ensure_subissue() {
     url=$(printf '%s' "$row" | "$JQ" -r '.url')
     body=$(printf '%s' "$row" | "$JQ" -r '.body // ""')
     if printf '%s\n' "$body" | grep -Fxq "$(scope_marker "$unit")"; then
-      strong+=("${num}	${title}	${url}")
+      strong+=("${num}	${url}")
     elif [[ "$title" == "$unit: "* ]]; then
-      weak+=("${num}	${title}	${url}")
+      weak+=("${num}	${url}")
     fi
   done <"$list"
   rm -f -- "$list"
@@ -973,33 +1023,26 @@ ensure_subissue() {
   elif [ "${#weak[@]}" -gt 0 ]; then
     matches=("${weak[@]}")
   fi
-  if [ "${#matches[@]}" -eq 1 ]; then
-    SUB_NUMBER=${matches[0]%%$'\t'*}
-    rest=${matches[0]#*$'\t'}
-    SUB_URL=${rest#*$'\t'}
-    SUB_LINKED=true
-    save_subissue_state "$issue" "$unit" "$modules_json" "$branch" "$depends_json" "$description"
-    ui_info "Reusing sub-issue #${SUB_NUMBER} for ${unit}."
-    state_unlock
-    return 0
-  fi
   if [ "${#matches[@]}" -gt 1 ]; then
     if [ "${RIVAAS_NONINTERACTIVE:-}" = 1 ]; then
       die "Several sub-issues match ${unit}. Set RIVAAS_SUBISSUE_MAP=${unit}=<number>. No new issue was created."
     fi
     local choice
     choice=$(gum_choose one "Which existing sub-issue is ${unit}?" "${matches[@]}") || die "No sub-issue selected. Nothing new was created."
-    SUB_NUMBER=${choice%%$'\t'*}
-    rest=${choice#*$'\t'}
-    SUB_URL=${rest#*$'\t'}
+    matches=("$choice")
+  fi
+  if [ "${#matches[@]}" -eq 1 ]; then
+    SUB_NUMBER=${matches[0]%%$'\t'*}
+    SUB_URL=${matches[0]#*$'\t'}
     SUB_LINKED=true
-    save_subissue_state "$issue" "$unit" "$modules_json" "$branch" "$depends_json" "$description"
+    SUB_PENDING=false
+    record_subissue "$issue" "$unit"
+    ui_info "Reusing sub-issue #${SUB_NUMBER} for ${unit}."
     state_unlock
     return 0
   fi
   SUB_PENDING=true
-  SUB_NUMBER=""
-  save_subissue_state "$issue" "$unit" "$modules_json" "$branch" "$depends_json" "$description"
+  record_subissue "$issue" "$unit"
   local created body_file
   body_file=$(mktemp)
   printf '%s\n\nPart of #%s.\n' "$(scope_marker "$unit")" "$parent" >"$body_file"
@@ -1009,25 +1052,24 @@ ensure_subissue() {
       SUB_URL=$created
       SUB_NUMBER=${created##*/}
       SUB_PENDING=false
-      save_subissue_state "$issue" "$unit" "$modules_json" "$branch" "$depends_json" "$description"
-      ui_warn "Issue #${SUB_NUMBER} was created for ${unit}, but gh reported a later failure. It is saved. Prepare will not create another."
+      record_subissue "$issue" "$unit"
+      ui_warn "Issue #${SUB_NUMBER} was created for ${unit}, but gh reported a later failure. It is saved."
       state_unlock
       return 0
     fi
-    die "Creating a sub-issue for ${unit} failed and no issue URL was returned. It was not retried. Check GitHub before preparing again."
+    die "Creating a sub-issue for ${unit} failed and no issue URL was returned. It was not retried."
   fi
   rm -f -- "$body_file"
   SUB_URL=$created
   SUB_NUMBER=${created##*/}
   [[ "$SUB_NUMBER" =~ ^[0-9]+$ ]] || die "Could not parse the new issue number from ${created}. It was not retried."
   SUB_PENDING=false
-  save_subissue_state "$issue" "$unit" "$modules_json" "$branch" "$depends_json" "$description"
   if confirm_subissue_link "$parent" "$SUB_NUMBER" "$repo"; then
     SUB_LINKED=true
-    save_subissue_state "$issue" "$unit" "$modules_json" "$branch" "$depends_json" "$description"
   else
-    ui_warn "Issue #${SUB_NUMBER} was created for ${unit}. Linking it under #${parent} is not confirmed. Retry prepare. Another issue will not be created."
+    ui_warn "Issue #${SUB_NUMBER} was created for ${unit}. Linking it under #${parent} is not confirmed. Retry prepare."
   fi
+  record_subissue "$issue" "$unit"
   state_unlock
 }
 
@@ -1035,7 +1077,7 @@ prepare_new() {
   local issue="$1"
   local base="$2"
   local base_sha="$3"
-  local available selected count group justification
+  local available selected
   require_pr_base
   base_sha=$PR_BASE_SHA
   if [ -n "$BASE_LOCAL_SHA" ] && [ "$BASE_LOCAL_SHA" != "$base_sha" ]; then
@@ -1184,7 +1226,7 @@ prepare_new() {
   upsert_issue "$issue" "$ISSUE_TITLE" "$base"
 
   local id branch modules_json depends_json dest plan
-  local existing_branch existing_sub existing_url existing_linked existing_pr existing_pending
+  local existing_branch existing_sub existing_pr
   local -a deps=()
   local line dep_on number
   for id in "${units[@]}"; do
@@ -1208,23 +1250,17 @@ prepare_new() {
     fi
     existing_branch=""
     existing_sub=""
-    existing_url=""
-    existing_linked=false
     existing_pr=""
-    existing_pending=false
     if [ -n "$plan" ]; then
-      existing_branch=$(printf '%s' "$plan" | "$JQ" -r '.branch // empty')
-      existing_sub=$(printf '%s' "$plan" | "$JQ" -r '.sub_issue // empty')
-      existing_url=$(printf '%s' "$plan" | "$JQ" -r '.sub_issue_url // empty')
-      existing_linked=$(printf '%s' "$plan" | "$JQ" -r '.sub_linked // false')
-      existing_pr=$(printf '%s' "$plan" | "$JQ" -r '.pr_url // empty')
-      existing_pending=$(printf '%s' "$plan" | "$JQ" -r '.sub_pending // false')
+      IFS=$'\t' read -r existing_branch existing_sub existing_pr < <(printf '%s' "$plan" | "$JQ" -r '[.branch // "", (.sub_issue // ""), .pr_url // ""] | @tsv')
+    elif [ "$scope_count" -gt 1 ]; then
+      upsert_plan "$issue" "$(make_plan_json "$id" "$modules_json" "" "" "$depends_json" "${want_desc[$id]}" false "")"
     fi
     SUB_NUMBER=""
     SUB_URL=""
     SUB_LINKED=false
     if [ "$scope_count" -gt 1 ]; then
-      ensure_subissue "$issue" "$id" "${want_desc[$id]}" "$issue" "$modules_json" "$existing_branch" "$depends_json" "$existing_sub" "$existing_url" "$existing_linked" "${existing_pending:-false}"
+      ensure_subissue "$issue" "$id" "${want_desc[$id]}" "$issue"
     fi
     number=$issue
     if [ -n "$SUB_NUMBER" ]; then
@@ -1248,9 +1284,6 @@ prepare_new() {
       fi
     fi
     plan=$(make_plan_json "$id" "$modules_json" "$branch" "" "$depends_json" "${want_desc[$id]}" false "")
-    if [ -n "$SUB_NUMBER" ]; then
-      plan=$(printf '%s' "$plan" | "$JQ" --argjson num "$SUB_NUMBER" --arg url "$SUB_URL" --argjson linked "$SUB_LINKED" '.sub_issue = $num | .sub_issue_url = $url | .sub_linked = $linked')
-    fi
     upsert_plan "$issue" "$plan"
     ui_info "Branch for ${id}: ${branch}"
   done
@@ -1461,26 +1494,34 @@ link_pr() {
   fi
   [[ "$number" =~ ^[0-9]+$ ]] || die "Pull request number must be an integer."
   require_gh
-  local json
-  json=$("$GH" pr view "$number" --json number,url,state,isDraft,headRefName,title) || die "Could not read pull request #${number}."
+  local json repo
+  repo=$(github_repo) || die "No GitHub remote is available to read pull request #${number}."
+  json=$("$GH" pr view "$number" --repo "$repo" --json number,url,state,isDraft,headRefName,title) || die "Could not read pull request #${number}."
   local url state head title
   url=$(printf '%s' "$json" | "$JQ" -r '.url')
   state=$(printf '%s' "$json" | "$JQ" -r '.state')
   head=$(printf '%s' "$json" | "$JQ" -r '.headRefName')
   title=$(printf '%s' "$json" | "$JQ" -r '.title')
   local -a units=()
-  local repo row file
-  repo=$(github_repo) || die "Could not read pull request files. No GitHub remote is available."
+  local row file
   local raw
   raw=$(mktemp)
   if ! "$GH" api --paginate "repos/${repo}/pulls/${number}/files" >"$raw"; then
     rm -f -- "$raw"
     die "Could not read the files in pull request #${number}. It was not linked."
   fi
+  local tip base_tip
+  tip=$("$GIT" rev-parse --verify --quiet "refs/heads/${head}^{commit}" || true)
+  [ -n "$tip" ] || die "Branch ${head} is not in this clone. Fetch it, then link again. The pull request was not linked."
+  base_tip=$("$GIT" rev-parse --verify --quiet "origin/${base}^{commit}" || true)
   local -A seen_scope=()
   while IFS= read -r row; do
     [ -n "$row" ] || continue
-    file=$(scope_in_revs "$row")
+    if [ -n "$base_tip" ]; then
+      file=$(scope_in_revs "$row" "$tip" "$base_tip")
+    else
+      file=$(scope_in_revs "$row" "$tip")
+    fi
     [ -n "$file" ] || continue
     seen_scope["$file"]=1
   done < <("$JQ" -sr '.[] | .[] | .filename, (.previous_filename // empty)' "$raw")
@@ -1851,7 +1892,18 @@ issue_for_branch() {
 
 existing_pr_json() {
   local branch="$1"
-  "$GH" pr list --head "$branch" --state all --json number,url,state,isDraft
+  local repo head
+  repo=$(github_repo) || return 1
+  head=$(pr_head_ref "$branch") || return 1
+  "$GH" pr list --repo "$repo" --head "$head" --state all --json number,url,state,isDraft
+}
+
+# A parent may be closed only when this issue has one active module plan.
+single_module_issue() {
+  local issue="$1"
+  local n
+  n=$(active_plan_ids "$issue" 2>/dev/null | grep -c . || true)
+  [ "$n" -le 1 ]
 }
 
 must_draft() {
@@ -1912,8 +1964,11 @@ cmd_create() {
     issue_now=$(issue_for_branch "$branch" 2>/dev/null || true)
     plan_now=$(current_plan_for_branch "$branch" 2>/dev/null || true)
     if [ -n "$plan_now" ] && [ -n "$issue_now" ]; then
-      plan_now=$(printf '%s' "$plan_now" | "$JQ" --arg url "$existing_url" --argjson num "$existing_num" '.pr_url = $url | .pr_number = $num')
-      upsert_plan "$issue_now" "$plan_now"
+      local plan_id
+      plan_id=$(printf '%s' "$plan_now" | "$JQ" -r '.id')
+      patch_plan "$issue_now" "$plan_id" \
+        '.pr_url = $url | .pr_number = (if .pr_number == null or .pr_number == "" or (.pr_number | tostring) == ($num | tostring) then $num else error("refusing to replace " + (.pr_number | tostring) + " with " + ($num | tostring)) end)' \
+        --arg url "$existing_url" --argjson num "$existing_num"
       ui_info "Recorded pull request #${existing_num} on the local plan."
     fi
     ui_ok "Pull request already exists: ${existing_url}"
@@ -1983,11 +2038,14 @@ cmd_create() {
     if [ "${RIVAAS_CLOSE_SUB:-}" = 1 ] || { [ "${RIVAAS_NONINTERACTIVE:-}" != 1 ] && confirm_default_no "Does this pull request fully complete sub-issue #${sub_issue}?"; }; then
       close_direct=1
     fi
-  else
+  elif single_module_issue "$issue"; then
     sub_issue=""
     if [ "${RIVAAS_CLOSE_PARENT:-}" = 1 ] || { [ "${RIVAAS_NONINTERACTIVE:-}" != 1 ] && confirm_default_no "Does this pull request fully resolve issue #${issue}?"; }; then
       close_direct=1
     fi
+  else
+    sub_issue=""
+    ui_warn "Issue #${issue} has more than one module plan. This pull request will not close it."
   fi
 
   local depends="None"
@@ -2015,6 +2073,11 @@ cmd_create() {
       printf '%s\n' "$edited" >"$body_file"
     fi
   fi
+  if [ "$close_direct" != 1 ] || [ -n "$sub_issue" ]; then
+    local scrubbed
+    scrubbed=$(sed -E "s/(Fixes|Closes|Resolves) #${issue}\\b/Refs #${issue}/g" "$body_file")
+    printf '%s\n' "$scrubbed" >"$body_file"
+  fi
 
   local draft=0
   if [ -n "$plan" ] && must_draft "$issue" "$plan"; then
@@ -2023,21 +2086,24 @@ cmd_create() {
     draft=1
   fi
 
+  resolve_github || die "Could not tell which GitHub repository this pull request belongs to."
+  local head_ref
+  head_ref=$(pr_head_ref "$branch") || die "Could not tell which branch to open against ${GH_REPO}."
   if [ "${RIVAAS_NONINTERACTIVE:-}" = 1 ]; then
     [ "${RIVAAS_PUSH:-}" = 1 ] || die "Refusing to push without RIVAAS_PUSH=1. Push the branch yourself, then rerun create."
   else
-    confirm_default_yes "Push ${branch} to origin and open the pull request?" || die "Not pushed. Nothing was opened."
+    confirm_default_yes "Push ${branch} to ${PUSH_REMOTE} and open the pull request on ${GH_REPO}?" || die "Not pushed. Nothing was opened."
   fi
-  "$GIT" push -u origin HEAD || die "Push failed. No pull request was created."
+  "$GIT" push -u "$PUSH_REMOTE" "HEAD:refs/heads/${branch}" || die "Push failed. No pull request was created."
 
-  local -a args=(pr create --base "$base" --head "$branch" --title "$title" --body-file "$body_file")
+  local -a args=(pr create --repo "$GH_REPO" --base "$base" --head "$head_ref" --title "$title" --body-file "$body_file")
   if [ "$draft" -eq 1 ]; then
     args+=(--draft)
   fi
   local url
   url=$("$GH" "${args[@]}") || die "gh pr create failed."
   local number
-  number=$("$GH" pr view --json number --jq '.number' 2>/dev/null || true)
+  number=$("$GH" pr view "$url" --repo "$GH_REPO" --json number --jq '.number' 2>/dev/null || true)
   ui_ok "Pull request: ${url}"
   if [ "$draft" -eq 1 ]; then
     ui_info "Opened as a draft because a dependency is still unpublished or you asked for a draft."
@@ -2051,12 +2117,15 @@ cmd_create() {
   fi
 
   if [ -n "$plan" ]; then
-    plan=$(printf '%s' "$plan" | "$JQ" --arg url "$url" --argjson num "${number:-null}" --arg sub "${sub_issue:-}" '
-      .pr_url = $url
-      | .pr_number = (if $num == null then .pr_number else $num end)
-      | .sub_issue = (if $sub == "" then .sub_issue else ($sub | tonumber) end)
-    ')
-    upsert_plan "$issue" "$plan"
+    local plan_id
+    plan_id=$(printf '%s' "$plan" | "$JQ" -r '.id')
+    if [ -n "${number:-}" ]; then
+      patch_plan "$issue" "$plan_id" \
+        '.pr_url = $url | .pr_number = (if .pr_number == null or .pr_number == "" or (.pr_number | tostring) == ($num | tostring) then $num else error("refusing to replace " + (.pr_number | tostring) + " with " + ($num | tostring)) end)' \
+        --arg url "$url" --argjson num "$number"
+    else
+      patch_plan "$issue" "$plan_id" '.pr_url = $url' --arg url "$url"
+    fi
   fi
   rm -f "$body_file"
 }
@@ -2137,7 +2206,12 @@ cmd_status() {
       if [ -n "$pr_url" ]; then
         printf '    pull request: %s\n' "$pr_url"
         if [ "${RIVAAS_OFFLINE:-}" != 1 ] && [ -n "$pr_num" ] && { [ -x "$GH" ] || command -v "$GH" >/dev/null 2>&1; }; then
-          live=$("$GH" pr view "$pr_num" --json state,isDraft,mergeCommit --jq '[ (if .isDraft then "DRAFT" else .state end), (.mergeCommit.oid // "") ] | join(" ")' 2>/dev/null || true)
+          local -a repo_flag=()
+          local repo_name=""
+          if repo_name=$(github_repo); then
+            repo_flag=(--repo "$repo_name")
+          fi
+          live=$("$GH" pr view "$pr_num" "${repo_flag[@]}" --json state,isDraft,mergeCommit --jq '[ (if .isDraft then "DRAFT" else .state end), (.mergeCommit.oid // "") ] | join(" ")' 2>/dev/null || true)
         fi
       else
         printf '    pull request: not created\n'

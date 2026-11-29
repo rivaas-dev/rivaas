@@ -6,6 +6,8 @@ on:
 
 # Read the pull request payload and file list only.
 # Do not write, and do not check out a privileged workflow to run contributor code.
+# The job can check merged pull requests, published tags, and go.mod versions.
+# Closing the parent issue stays a maintainer decision.
 permissions:
   contents: read
   pull-requests: read
@@ -21,6 +23,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
 
       - name: Validate pull request metadata
         env:
