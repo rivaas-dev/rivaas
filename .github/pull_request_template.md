@@ -22,7 +22,7 @@ Refs #
 
 **Depends on:** None
 
-<!-- Link prerequisite PRs or published module versions when applicable. -->
+<!-- Name the pull request and, for a Go module, the published tag. Example: #8 binding/v0.4.0 -->
 
 ## Testing
 

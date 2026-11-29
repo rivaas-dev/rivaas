@@ -593,10 +593,12 @@ worktree_base_dir() {
 
 worktree_path_for_branch() {
   local branch="$1"
-  local safe base
-  safe=$(printf '%s' "$branch" | tr '/ ' '--')
+  local safe hash base
+  # A hash keeps middleware/bodylimit and middleware-bodylimit from sharing a path.
+  safe=$(printf '%s' "$branch" | tr '/ ' '__')
+  hash=$(printf '%s' "$branch" | sha256sum | awk '{print $1}' | cut -c1-10)
   base=$(worktree_base_dir)
-  printf '%s/%s\n' "$base" "$safe"
+  printf '%s/%s-%s\n' "$base" "$safe" "$hash"
 }
 
 state_file() {
@@ -622,104 +624,116 @@ ensure_state_file() {
 # ---- module dependency graph ----
 
 declare -gA RIVAAS_MODPATH=()
+declare -gA RIVAAS_FETCHED=()
+GOCMD="${GO:-go}"
+TSORT="${TSORT:-tsort}"
+
+# Scope of a path using the worktree and any given revisions.
+# A module that exists only on the branch, or only on the base, still counts.
+scope_in_revs() {
+  local path="$1"
+  shift
+  local dir rev
+  dir=$(dirname -- "$path")
+  [ "$dir" = "." ] && {
+    printf '%s\n' contrib
+    return 0
+  }
+  while [ -n "$dir" ] && [ "$dir" != "." ] && [ "$dir" != "/" ]; do
+    if ! is_auxiliary_dir "$dir"; then
+      if [ -f "$dir/go.mod" ]; then
+        printf '%s\n' "$dir"
+        return 0
+      fi
+      for rev in "$@"; do
+        [ -n "$rev" ] || continue
+        if "$GIT" cat-file -e "${rev}:${dir}/go.mod" 2>/dev/null; then
+          printf '%s\n' "$dir"
+          return 0
+        fi
+      done
+    fi
+    dir=$(dirname -- "$dir")
+  done
+  printf '%s\n' contrib
+}
 
 load_module_index() {
-  local dir mpath
+  [ "${RIVAAS_MODINDEX_LOADED:-}" = 1 ] && return 0
+  local dir mpath json
   RIVAAS_MODPATH=()
   while IFS= read -r dir; do
-    [ -z "$dir" ] && continue
+    [ -n "$dir" ] || continue
     [ -f "$dir/go.mod" ] || continue
-    mpath=$(sed -n 's/^module[[:space:]]\+//p' "$dir/go.mod" | head -1)
+    if ! json=$("$GOCMD" mod edit -json "$dir/go.mod"); then
+      ui_error "Could not parse ${dir}/go.mod"
+      return 1
+    fi
+    mpath=$(printf '%s' "$json" | "$JQ" -r '.Module.Path // empty')
     [ -n "$mpath" ] || continue
     RIVAAS_MODPATH["$mpath"]=$dir
   done < <(list_publishable_modules)
+  RIVAAS_MODINDEX_LOADED=1
 }
 
-# Print module directories that this unit requires via go.mod.
+# Module directories required by this unit. Direct and indirect requirements
+# are both hints. This does not decide a change-level dependency.
 declared_dep_dirs() {
   local unit="$1"
   local gomod="$unit/go.mod"
-  local mpath dir
+  local json mpath dir
   [ -f "$gomod" ] || return 0
-  load_module_index
+  load_module_index || return 1
+  if ! json=$("$GOCMD" mod edit -json "$gomod"); then
+    ui_error "Could not parse ${gomod}"
+    return 1
+  fi
   while IFS= read -r mpath; do
     [ -n "$mpath" ] || continue
     dir=${RIVAAS_MODPATH[$mpath]:-}
     [ -n "$dir" ] || continue
     [ "$dir" = "$unit" ] && continue
     printf '%s\n' "$dir"
-  done < <(awk '
-    /^require[[:space:]]*\(/ { block=1; next }
-    /^\)/ { block=0; next }
-    block && $1 ~ /^rivaas\.dev\// { print $1; next }
-    /^require[[:space:]]+rivaas\.dev\// { print $2 }
-  ' "$gomod")
+  done < <(printf '%s' "$json" | "$JQ" -r '.Require[]?.Path')
 }
 
-# Kahn topological sort.
-# Arguments: nodes (one per line file) and edges "dependent<TAB>dependency".
-# Prints nodes with dependencies first. Returns 2 on a cycle.
-topo_sort() {
+# GNU tsort. Edges are "dependent<TAB>dependency".
+# Identical pairs declare isolated nodes. A real self-edge is rejected first.
+# Prints nothing usable when the graph has a cycle.
+order_plans() {
   local nodes_file="$1"
   local edges_file="$2"
-  local -a nodes=()
-  local -A indeg=()
-  local -A deps_of=()
-  local node dep line ready progress next
-  local -a queue=()
-  local -a out=()
+  local node dep on
+  local -A known=()
+  local input out
+  input=$(mktemp)
   while IFS= read -r node; do
-    [ -z "$node" ] && continue
-    nodes+=("$node")
-    indeg["$node"]=0
-  done <"$nodes_file"
-  while IFS= read -r line; do
-    [ -z "$line" ] && continue
-    node=${line%%$'\t'*}
-    dep=${line#*$'\t'}
-    indeg["$node"]=$((${indeg[$node]:-0} + 1))
-    deps_of["$dep"]+="$node"$'\n'
-  done <"$edges_file"
-  for node in "${nodes[@]}"; do
-    if [ "${indeg[$node]}" -eq 0 ]; then
-      queue+=("$node")
+    [ -n "$node" ] || continue
+    known["$node"]=1
+    printf '%s %s\n' "$node" "$node"
+  done <"$nodes_file" >"$input"
+  while IFS=$'\t' read -r dep on || [ -n "${dep:-}" ]; do
+    [ -n "${dep:-}" ] || continue
+    if [ -z "${known[$dep]:-}" ] || [ -z "${known[$on]:-}" ]; then
+      printf 'dependency %s -> %s is not one of the plans for this issue\n' "$dep" "$on" >&2
+      rm -f -- "$input"
+      return 2
     fi
-  done
-  while [ "${#queue[@]}" -gt 0 ]; do
-    node=${queue[0]}
-    queue=("${queue[@]:1}")
-    out+=("$node")
-    while IFS= read -r next; do
-      [ -z "$next" ] && continue
-      indeg["$next"]=$((${indeg[$next]} - 1))
-      if [ "${indeg[$next]}" -eq 0 ]; then
-        queue+=("$next")
-      fi
-    done <<<"${deps_of[$node]:-}"
-  done
-  if [ "${#out[@]}" -ne "${#nodes[@]}" ]; then
-    printf '%s\n' "dependency cycle" >&2
+    if [ "$dep" = "$on" ]; then
+      printf 'self-dependency is not valid: %s\n' "$dep" >&2
+      rm -f -- "$input"
+      return 2
+    fi
+    printf '%s %s\n' "$on" "$dep" >>"$input"
+  done <"$edges_file"
+  out=$(mktemp)
+  if ! "$TSORT" "$input" >"$out"; then
+    printf 'dependency cycle\n' >&2
+    rm -f -- "$input" "$out"
     return 2
   fi
-  printf '%s\n' "${out[@]}"
-}
-
-# Nodes with no unmet dependencies, preserving the input node order.
-ready_nodes() {
-  local nodes_file="$1"
-  local edges_file="$2"
-  local -A blocked=()
-  local line node
-  while IFS= read -r line; do
-    [ -z "$line" ] && continue
-    node=${line%%$'\t'*}
-    blocked["$node"]=1
-  done <"$edges_file"
-  while IFS= read -r node; do
-    [ -z "$node" ] && continue
-    [ -n "${blocked[$node]:-}" ] && continue
-    printf '%s\n' "$node"
-  done <"$nodes_file"
+  cat "$out"
+  rm -f -- "$input" "$out"
 }
 
 slugify() {
@@ -795,15 +809,40 @@ base_sha_for() {
   return 1
 }
 
-# True when a tag for the module contains the given commit.
-tag_contains_commit() {
+# Published module tags for one remote, cached for this process.
+# Return 0 when a remote tag contains sha, 1 when none does, 2 when unverified.
+# A local-only tag is ignored. Local tags are not created or deleted.
+published_tag_contains() {
   local unit="$1"
   local sha="$2"
-  local tag
-  [ -n "$sha" ] || return 1
-  tag=$("$GIT" tag -l "$unit/v*" --sort=-v:refname | head -1)
-  [ -n "$tag" ] || return 1
-  "$GIT" merge-base --is-ancestor "$sha" "$tag^{commit}" 2>/dev/null
+  local remote="${3:-${BASE_REMOTE:-}}"
+  TAG_READY_NAME=""
+  [ -n "$sha" ] || return 2
+  [ -n "$remote" ] || return 2
+  if ! "$GIT" cat-file -e "${sha}^{commit}" 2>/dev/null; then
+    return 2
+  fi
+  if [ -z "${BASE_REMOTE_SHA:-}" ]; then
+    return 2
+  fi
+  "$GIT" merge-base --is-ancestor "$sha" "$BASE_REMOTE_SHA" 2>/dev/null || return 1
+  local key="tags:${remote}:${unit}"
+  if [ "${RIVAAS_FETCHED[$key]:-}" != 1 ]; then
+    if ! "$GIT" fetch --no-tags "$remote" "+refs/tags/${unit}/v*:refs/rivaas/verify/${unit}/v*" >/dev/null 2>&1; then
+      return 2
+    fi
+    RIVAAS_FETCHED["$key"]=1
+  fi
+  local ref name
+  while IFS= read -r ref; do
+    [ -n "$ref" ] || continue
+    if "$GIT" merge-base --is-ancestor "$sha" "${ref}^{commit}" 2>/dev/null; then
+      name=${ref#refs/rivaas/verify/}
+      TAG_READY_NAME=$name
+      return 0
+    fi
+  done < <("$GIT" for-each-ref --format='%(refname)' "refs/rivaas/verify/${unit}")
+  return 1
 }
 
 clean_ai_output() {

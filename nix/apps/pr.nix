@@ -16,6 +16,8 @@ in
       export GUM=${pkgs.gum}/bin/gum
       export JQ=${pkgs.jq}/bin/jq
       export FIND=${pkgs.findutils}/bin/find
+      export GO=${pkgs.go}/bin/go
+      export TSORT=${pkgs.coreutils}/bin/tsort
       if [ -x ${pkgs.cursor-cli}/bin/cursor-agent ]; then
         export CURSOR_AGENT=${pkgs.cursor-cli}/bin/cursor-agent
       fi

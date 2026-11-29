@@ -217,21 +217,34 @@ if [ -n "$depends" ] && [ "$depends_norm" != none ]; then
     [ -z "$num" ] && continue
     state=$(lookup_dep "$num")
     case "$state" in
-      MERGED|CLOSED) ;;
-      OPEN|DRAFT)
-        policy_warn "Depends on #${num}, which is ${state}. Keep this pull request in draft until that dependency is merged, and do not treat it as independently merge-ready."
+      MERGED) ;;
+      OPEN|DRAFT|CLOSED)
+        if [ "$DRAFT" = true ]; then
+          policy_warn "Depends on #${num}, which is ${state}. A closed pull request is not merged. This draft is not merge-ready."
+        else
+          policy_error "Depends on #${num}, which is ${state}. A closed pull request is not merged. Keep this pull request in draft until the dependency is merged and released."
+        fi
         ;;
       *)
-        policy_warn "Could not verify dependency #${num}. Check it before marking this pull request ready."
+        if [ "$DRAFT" = true ]; then
+          policy_warn "Could not verify dependency #${num}. It is not treated as satisfied."
+        else
+          policy_error "Could not verify dependency #${num}. Refusing to treat it as satisfied."
+        fi
         ;;
     esac
   done < <(printf '%s\n' "$depends" | grep -Eo '#[0-9]+' | tr -d '#' | sort -u)
+  if printf '%s\n' "$depends" | grep -Eq '[A-Za-z0-9_./-]+/v[0-9]'; then
+    :
+  elif [ "$DRAFT" != true ] && printf '%s\n' "$depends" | grep -Eq 'not released|unverified'; then
+    policy_error "Depends on names a module that is not released. Cite the merged pull request and the published module tag, for example #8 binding/v0.4.0."
+  fi
 fi
 
 declare -A scopes_hit=()
 while IFS= read -r file; do
   [ -z "$file" ] && continue
-  scope=$(category_for_path "$file")
+  scope=$(scope_in_revs "$file" HEAD)
   if [ -z "$scope" ]; then
     policy_error "Could not assign \"${file}\" to a module or contrib."
     continue
