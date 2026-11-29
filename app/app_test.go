@@ -56,8 +56,7 @@ func TestNew_ConfigErrors(t *testing.T) {
 			wantErrType: &ConfigErrors{},
 			checkError: func(t *testing.T, err error) {
 				t.Helper()
-				var ce *ConfigErrors
-				if errors.As(err, &ce) {
+				if ce, ok := errors.AsType[*ConfigErrors](err); ok {
 					assert.True(t, ce.HasErrors())
 					assert.NotEmpty(t, ce.All())
 					// Check that one of the errors is about serviceName
@@ -80,8 +79,7 @@ func TestNew_ConfigErrors(t *testing.T) {
 			wantErrType: &ConfigErrors{},
 			checkError: func(t *testing.T, err error) {
 				t.Helper()
-				var ce *ConfigErrors
-				if errors.As(err, &ce) {
+				if ce, ok := errors.AsType[*ConfigErrors](err); ok {
 					found := false
 					for _, e := range ce.All() {
 						if e.Field == "serviceVersion" {
@@ -105,8 +103,7 @@ func TestNew_ConfigErrors(t *testing.T) {
 			wantErrType: &ConfigErrors{},
 			checkError: func(t *testing.T, err error) {
 				t.Helper()
-				var ce *ConfigErrors
-				if errors.As(err, &ce) {
+				if ce, ok := errors.AsType[*ConfigErrors](err); ok {
 					found := false
 					for _, e := range ce.All() {
 						if e.Field == "environment" {
@@ -193,8 +190,7 @@ func TestNew_ConfigErrors(t *testing.T) {
 			wantErrType: &ConfigErrors{},
 			checkError: func(t *testing.T, err error) {
 				t.Helper()
-				var ce *ConfigErrors
-				if errors.As(err, &ce) {
+				if ce, ok := errors.AsType[*ConfigErrors](err); ok {
 					found := false
 					for _, e := range ce.All() {
 						if e.Field == "server.readTimeout" && strings.Contains(e.Message, "read timeout should not exceed") {
@@ -237,8 +233,7 @@ func TestNew_ConfigErrors(t *testing.T) {
 			wantErrType: &ConfigErrors{},
 			checkError: func(t *testing.T, err error) {
 				t.Helper()
-				var ce *ConfigErrors
-				if errors.As(err, &ce) {
+				if ce, ok := errors.AsType[*ConfigErrors](err); ok {
 					// Should have multiple errors
 					assert.Greater(t, len(ce.All()), 1, "should have multiple config errors")
 					// Check error message format
@@ -269,9 +264,7 @@ func TestNew_ConfigErrors(t *testing.T) {
 
 				// Check error type if specified
 				if tt.wantErrType != nil {
-					// Use errors.As for type checking
-					var target *ConfigErrors
-					if errors.As(err, &target) {
+					if target, ok := errors.AsType[*ConfigErrors](err); ok {
 						assert.NotNil(t, target)
 					}
 				}
@@ -859,9 +852,8 @@ func TestApp_RouteRegistration(t *testing.T) {
 	})
 
 	app.DELETE("/users/:id", func(c *Context) {
-		if err := c.String(http.StatusNoContent, ""); err != nil {
-			slog.ErrorContext(c.RequestContext(), "failed to write response", "err", err)
-		}
+		// 204 does not allow a body. Go 1.27's ResponseRecorder rejects the write.
+		c.Status(http.StatusNoContent)
 	})
 
 	app.PATCH("/users/:id", func(c *Context) {
@@ -993,9 +985,8 @@ func TestGroup_HttpMethods(t *testing.T) {
 		}
 	})
 	api.DELETE("/items/:id", func(c *Context) {
-		if err := c.String(http.StatusNoContent, ""); err != nil {
-			slog.ErrorContext(c.RequestContext(), "failed to write response", "err", err)
-		}
+		// 204 does not allow a body. Go 1.27's ResponseRecorder rejects the write.
+		c.Status(http.StatusNoContent)
 	})
 	api.PATCH("/items/:id", func(c *Context) {
 		id := c.Param("id")
@@ -1123,7 +1114,8 @@ func TestVersionGroup_HttpMethods(t *testing.T) {
 		require.NoError(t, c.Stringf(http.StatusOK, "v1-updated-%s", c.Param("id")))
 	})
 	v1.DELETE("/data/:id", func(c *Context) {
-		require.NoError(t, c.String(http.StatusNoContent, ""))
+		// 204 does not allow a body. Go 1.27's ResponseRecorder rejects the write.
+		c.Status(http.StatusNoContent)
 	})
 	v1.PATCH("/data/:id", func(c *Context) {
 		require.NoError(t, c.Stringf(http.StatusOK, "v1-patched-%s", c.Param("id")))

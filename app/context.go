@@ -74,7 +74,7 @@ type bindingMetadata struct {
 }
 
 // Bind binds request data and validates it.
-// Bind is the recommended method for handling request input.
+// Bind writes into an existing value. To return a typed value, use [Context.BindAs].
 //
 // Bind automatically:
 //   - Detects Content-Type and binds from appropriate sources
@@ -284,8 +284,7 @@ func (c *Context) bindJSON(out any, opts []binding.Option) error {
 
 	// Translate binding.UnknownFieldError to validation.Error for consistency
 	err := binding.JSONTo(c.bindingMeta.rawBody, out, opts...)
-	var unkErr *binding.UnknownFieldError
-	if errors.As(err, &unkErr) {
+	if unkErr, ok := errors.AsType[*binding.UnknownFieldError](err); ok {
 		return &validation.Error{
 			Fields: []validation.FieldError{{
 				Code:    "json.unknown_field",
@@ -300,7 +299,8 @@ func (c *Context) bindJSON(out any, opts []binding.Option) error {
 // MustBind binds and validates, writing an error response on failure.
 // Returns true if successful, false if an error was written.
 //
-// MustBind eliminates boilerplate error handling for the common case.
+// MustBind writes into an existing value. To return a typed value, use
+// [Context.MustBindAs].
 //
 // Example:
 //
@@ -319,6 +319,7 @@ func (c *Context) MustBind(out any, opts ...BindOption) bool {
 
 // BindOnly binds request data without validation.
 // Use when you need fine-grained control over the bind/validate lifecycle.
+// To return a typed value, use [Context.BindOnlyAs].
 //
 // Example:
 //

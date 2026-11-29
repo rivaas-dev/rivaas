@@ -310,8 +310,7 @@ func TestServerConfig_Validate_Integration(t *testing.T) {
 		require.Error(t, err, "should return validation error")
 		assert.Nil(t, app, "app should be nil on validation error")
 
-		var ce *ConfigErrors
-		if errors.As(err, &ce) {
+		if ce, ok := errors.AsType[*ConfigErrors](err); ok {
 			// Should have multiple server config errors
 			serverErrorCount := 0
 			for _, e := range ce.All() {

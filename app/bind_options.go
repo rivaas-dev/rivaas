@@ -38,7 +38,8 @@ type bindConfig struct {
 }
 
 // BindOption configures Bind behavior.
-// BindOptions can be passed to [Context.Bind], [Context.MustBind], [Bind], and [MustBind].
+// Pass BindOptions to [Context.Bind], [Context.BindAs], [Context.MustBind],
+// [Context.MustBindAs], [Context.BindOnly], and [Context.BindOnlyAs].
 type BindOption func(*bindConfig)
 
 // WithStrict rejects unknown JSON fields during binding.
@@ -46,7 +47,7 @@ type BindOption func(*bindConfig)
 //
 // Example:
 //
-//	req, err := app.Bind[CreateUserRequest](c, app.WithStrict())
+//	req, err := c.BindAs[CreateUserRequest](app.WithStrict())
 //
 // Equivalent to the old BindAndValidateStrict method.
 func WithStrict() BindOption {
@@ -61,7 +62,7 @@ func WithStrict() BindOption {
 //
 // Example:
 //
-//	req, err := app.Bind[UpdateUserRequest](c, app.WithPartial())
+//	req, err := c.BindAs[UpdateUserRequest](app.WithPartial())
 func WithPartial() BindOption {
 	return func(cfg *bindConfig) {
 		cfg.partial = true
@@ -73,9 +74,9 @@ func WithPartial() BindOption {
 //
 // Example:
 //
-//	req, err := app.Bind[Request](c, app.WithoutValidation())
+//	req, err := c.BindAs[Request](app.WithoutValidation())
 //
-// Equivalent to using [Context.BindOnly] or [BindOnly].
+// Equivalent to using [Context.BindOnly] or [Context.BindOnlyAs].
 func WithoutValidation() BindOption {
 	return func(cfg *bindConfig) {
 		cfg.skipValidation = true
@@ -88,7 +89,7 @@ func WithoutValidation() BindOption {
 // Example:
 //
 //	pm, _ := validation.ComputePresence(rawJSON)
-//	req, err := app.Bind[Request](c, app.WithPresence(pm))
+//	req, err := c.BindAs[Request](app.WithPresence(pm))
 func WithPresence(pm validation.PresenceMap) BindOption {
 	return func(cfg *bindConfig) {
 		cfg.presence = pm
@@ -100,7 +101,7 @@ func WithPresence(pm validation.PresenceMap) BindOption {
 //
 // Example:
 //
-//	req, err := app.Bind[Request](c,
+//	req, err := c.BindAs[Request](
 //	    app.WithBindingOptions(
 //	        binding.WithTimeLayouts("2006-01-02"),
 //	        binding.WithMaxDepth(16),
@@ -117,7 +118,7 @@ func WithBindingOptions(opts ...binding.Option) BindOption {
 //
 // Example:
 //
-//	req, err := app.Bind[Request](c,
+//	req, err := c.BindAs[Request](
 //	    app.WithValidationOptions(
 //	        validation.WithStrategy(validation.StrategyTags),
 //	        validation.WithMaxErrors(10),

@@ -209,8 +209,8 @@ func ExampleContext_MustBind() {
 	// Output: Handler with MustBind registered
 }
 
-// ExampleBind demonstrates type-safe binding with generics.
-func ExampleBind() {
+// ExampleContext_BindAs demonstrates type-safe binding that returns a value.
+func ExampleContext_BindAs() {
 	a := app.MustNew()
 
 	type CreateUserRequest struct {
@@ -219,7 +219,7 @@ func ExampleBind() {
 	}
 
 	a.POST("/users", func(c *app.Context) {
-		req, err := app.Bind[CreateUserRequest](c)
+		req, err := c.BindAs[CreateUserRequest]()
 		if err != nil {
 			c.Fail(err)
 			return
@@ -237,8 +237,8 @@ func ExampleBind() {
 	// Output: Handler with generic Bind registered
 }
 
-// ExampleMustBind demonstrates type-safe binding with the Must pattern.
-func ExampleMustBind() {
+// ExampleContext_MustBindAs demonstrates the typed Must pattern.
+func ExampleContext_MustBindAs() {
 	a := app.MustNew()
 
 	type CreateUserRequest struct {
@@ -247,7 +247,7 @@ func ExampleMustBind() {
 	}
 
 	a.POST("/users", func(c *app.Context) {
-		req, ok := app.MustBind[CreateUserRequest](c)
+		req, ok := c.MustBindAs[CreateUserRequest]()
 		if !ok {
 			return // Error already written
 		}
@@ -274,7 +274,7 @@ func Example_partialValidation() {
 	}
 
 	a.PATCH("/users/:id", func(c *app.Context) {
-		req, err := app.Bind[UpdateUserRequest](c, app.WithPartial())
+		req, err := c.BindAs[UpdateUserRequest](app.WithPartial())
 		if err != nil {
 			c.Fail(err)
 			return
@@ -305,7 +305,7 @@ func Example_strictBinding() {
 	}
 
 	a.POST("/users", func(c *app.Context) {
-		req, err := app.Bind[CreateUserRequest](c, app.WithStrict())
+		req, err := c.BindAs[CreateUserRequest](app.WithStrict())
 		if err != nil {
 			c.Fail(err)
 			return
@@ -357,6 +357,40 @@ func ExampleContext_BindOnly() {
 
 	fmt.Println("Handler with separate bind and validate registered")
 	// Output: Handler with separate bind and validate registered
+}
+
+// ExampleContext_BindOnlyAs demonstrates typed binding without validation.
+func ExampleContext_BindOnlyAs() {
+	a := app.MustNew()
+
+	type CreateUserRequest struct {
+		Name  string `json:"name"`
+		Email string `json:"email"`
+	}
+
+	a.POST("/users", func(c *app.Context) {
+		req, err := c.BindOnlyAs[CreateUserRequest]()
+		if err != nil {
+			c.Fail(err)
+			return
+		}
+
+		req.Email = normalizeEmail(req.Email)
+
+		if validateErr := c.Validate(&req); validateErr != nil {
+			c.Fail(validateErr)
+			return
+		}
+
+		if jsonErr := c.JSON(http.StatusCreated, map[string]string{
+			"message": "User created",
+		}); jsonErr != nil {
+			log.Printf("Failed to write response: %v", jsonErr)
+		}
+	})
+
+	fmt.Println("Handler with typed bind and separate validate registered")
+	// Output: Handler with typed bind and separate validate registered
 }
 
 func normalizeEmail(email string) string {

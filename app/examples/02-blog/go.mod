@@ -1,6 +1,6 @@
 module example.com/blog
 
-go 1.25.7
+go 1.27.0
 
 require (
 	go.opentelemetry.io/otel v1.42.0

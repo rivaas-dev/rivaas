@@ -18,6 +18,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"slices"
 	"sync"
 
 	"rivaas.dev/openapi"
@@ -105,10 +106,8 @@ func (s *openapiState) Warnings() diag.Warnings {
 		return nil
 	}
 
-	// Return a copy
-	result := make(diag.Warnings, len(s.warnings))
-	copy(result, s.warnings)
-	return result
+	// Return a copy so callers cannot mutate the cached warnings.
+	return slices.Clone(s.warnings)
 }
 
 // API returns the OpenAPI configuration.
