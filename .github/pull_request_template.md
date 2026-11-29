@@ -14,9 +14,7 @@ Refs #
 
 ## Module Scope
 
-**Primary module:**
-
-**Additional modules:** None
+**Module:**
 
 **Breaking changes:** No
 

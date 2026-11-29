@@ -31,7 +31,7 @@ jobs:
           jq -r '.pull_request.body // ""' "$GITHUB_EVENT_PATH" > "${RUNNER_TEMP}/pr-body.md"
           draft=$(jq -r '.pull_request.draft' "$GITHUB_EVENT_PATH")
           number=$(jq -r '.pull_request.number' "$GITHUB_EVENT_PATH")
-          gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${number}/files" --jq '.[].filename' > "${RUNNER_TEMP}/pr-files.txt"
+          gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${number}/files" --jq '.[] | .filename, (.previous_filename // empty)' > "${RUNNER_TEMP}/pr-files.txt"
           bash scripts/contrib/pr-policy.sh \
             --title "$title" \
             --body-file "${RUNNER_TEMP}/pr-body.md" \

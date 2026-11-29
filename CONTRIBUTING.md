@@ -84,9 +84,9 @@ Start from an existing GitHub issue. The helper does not create that issue.
 nix run .#pr -- prepare 123
 ```
 
-The command reads the issue, looks at your branch and working tree, and lists modules with uncommitted changes. Pick the modules that belong to this issue. The default is one pull request per module. If you put several modules in one pull request, the helper asks for a one-line reason.
+The command reads the issue, looks at your branch and working tree, and lists modules with uncommitted changes. Pick every module that belongs to this issue. Each selected module becomes its own branch and its own pull request. There is no grouped pull request.
 
-It then asks which of those changes need new code that is not released yet. Answer from the work you actually did. A `require` line in `go.mod` is only a hint.
+It then asks which of those changes need new code that is not released yet. Answer from the work you actually did. A `require` line in `go.mod` is only a hint. You also write a short description for each module. That description is used for the sub-issue, the branch name, and the pull request title.
 
 For each module that can move now, prepare copies that module's files into a new Git worktree and a new branch. Your original checkout stays as it is, including the copied edits and any staged files from other modules. After the new branch has its commit, remove those copied paths from the original checkout yourself. The helper does not reset your tree. Nothing is committed, pushed, or tagged.
 
@@ -111,9 +111,11 @@ nix run .#pr -- create
 
 Create compares the branch with the default branch, refuses to open a second pull request for the same branch, and fills in the pull request template. You can edit the title and the body. The title looks like `router: add configurable timeout`. It uses the same prefix as the commit: the module path, or `contrib` for repository-wide files.
 
-The body uses `Refs #123` for the parent issue. It does not use `Fixes` or `Closes` on the parent. An intermediate pull request must leave the parent issue open.
+A single-module issue does not get a sub-issue. The branch is named `router/123-add-configurable-timeout`. The pull request says `Refs #123` unless you confirm that this pull request finishes the whole issue, in which case it may say `Closes #123`.
 
-If you want a sub-issue for this module, say yes when asked. Sub-issues are optional. A pull request that finishes its own sub-issue may say `Closes #124`. It still says `Refs #123` for the parent.
+When the issue needs more than one module, prepare creates one GitHub sub-issue per module before it names the branches. The branch uses the sub-issue number: `binding/6-expose-binding-helpers` and `app/7-add-generic-bind-methods`. Each pull request says `Refs #123` for the parent. It says `Closes #6` only when you confirm that it finishes that sub-issue. It never closes the parent. If linking a sub-issue fails, the issue number is still saved. Run prepare again to retry the link. A second issue is not created.
+
+An issue that starts with one module and later needs another keeps the existing branch. Prepare explains that, and it does not rename the branch or edit an open pull request. Check that the existing pull request does not use `Fixes` or `Closes` on the parent.
 
 If this branch depends on a module that is not merged and tagged yet, create opens a **draft**. A draft is not a request to merge. After the dependency is released, update the consumer's `go.mod`, push, and mark the pull request ready.
 
@@ -151,10 +153,10 @@ You can do the same work with Git, Go, and GitHub. Fork the repository if you do
 
 ```bash
 git fetch origin
-git checkout -b feat/router/123-configurable-timeout origin/main
+git checkout -b router/123-add-configurable-timeout origin/main
 ```
 
-Branch names are free-form. `type/module/issue-short-description` is easy to recognize later. Keep the branch limited to one module unless you have a reason to combine modules.
+Use `<module>/<issue-number>-<short-description>`. Nested modules keep their path: `middleware/bodylimit/12-handle-repeated-reads`. Repository-wide work uses `contrib/15-simplify-pr-workflow`. Do not prefix the name with `feat/` or `fix/`. One branch contains one module, or `contrib`, not both.
 
 ### Change and test
 
@@ -259,7 +261,7 @@ Examples:
 
 `app/examples/02-blog` and `router/benchmarks` are not title prefixes. Use the parent module.
 
-A pull request that is only the app part of a larger issue uses `app:`, not the parent issue's title. Open an issue with the same shape (`app: add generic bind methods to Context`, or `contrib: improve release documentation` when no module owns the request). A sub-issue, if you create one, uses the module that sub-issue actually changes. This repository does not rename issues that already exist.
+A pull request that is only the app part of a larger issue uses `app:`, not the parent issue's title. Open an issue with the same shape (`app: add generic bind methods to Context`, or `contrib: improve release documentation` when no module owns the request). A sub-issue title uses the module that sub-issue changes. This repository does not rename issues that already exist.
 
 You choose the final title. A suggestion from a tool is only a starting point. Put the kind of change in a GitHub label when you want one. The title does not need `feat`, `fix`, or `docs`.
 
@@ -269,26 +271,28 @@ The template asks for:
 
 - **Summary.** What changed, and why.
 - **Related Issue.** `Refs #123`, or `No related issue (maintenance).` for a maintenance change with no issue.
-- **Module scope.** The primary module, any extra modules, and whether the change breaks callers.
+- **Module scope.** The one module, or `contrib`, and whether the change breaks callers.
 - **Dependencies.** Other pull requests or released tags this one needs. `None` when there are none.
 - **Testing.** What you ran and what happened.
 - **Checklist.**
 
-A pull request that touches a second module lists it under **Additional modules** and says why those files are in this pull request.
+A pull request that also changes a second module, or mixes a module with `contrib`, is rejected. Split it.
 
 ### One issue, several pull requests
 
-Issue #123 can need a router change and an app change. Open two pull requests, both with `Refs #123`. Do not put `Fixes #123` on the first one. GitHub would close the issue when that pull request merges, before the app change exists.
-
-Sub-issues are for tracking, and only when they help. They are not created for every module.
+Issue #123 can need a binding change and an app change. Prepare creates a sub-issue for each module and a branch for each sub-issue. Both pull requests say `Refs #123`. The binding pull request may say `Closes #124` when it finishes that sub-issue. Do not put `Fixes #123` on either one. The parent stays open until you close it.
 
 ```text
-Issue #123  Add a configurable timeout
-  Sub-issue #124  Router timeout support
-  Sub-issue #125  App exposes the timeout
+Issue #123  app: add generic bind methods to Context
+  Sub-issue #124  binding: expose required binding helpers
+    branch binding/124-expose-binding-helpers
+  Sub-issue #125  app: add generic bind methods
+    branch app/125-add-generic-bind-methods
 ```
 
-The router pull request says `Refs #123` and, if it finishes that sub-issue, `Closes #124`. The parent stays open until you close it.
+A single-module issue has no sub-issue. Its branch uses the issue number directly, such as `app/123-add-generic-bind-methods`.
+
+`contrib` is its own scope. It does not share a pull request with a Go module, and it does not need a module release tag. A dependency on `contrib` is ready when that change is merged.
 
 ### Order
 

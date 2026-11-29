@@ -175,29 +175,15 @@ if printf '%s\n' "$related" | grep -Eq '(Fixes|Closes|Resolves) #[0-9]+' \
   :
 fi
 
-primary=$(field_value "Primary module")
+primary=$(field_value "Module")
+if [ -z "$primary" ]; then
+  primary=$(field_value "Primary module")
+fi
 primary=$(printf '%s' "$primary" | sed 's/[[:space:]]*$//')
 if [ -z "$primary" ]; then
-  policy_error "Set **Primary module:** to the module directory (for example router or middleware/bodylimit) or contrib."
+  policy_error "Set **Module:** to the module directory (for example router or middleware/bodylimit) or contrib."
 elif ! known_scope "$primary"; then
-  policy_error "Primary module \"${primary}\" is not a released module path or contrib. Example and benchmark directories use the parent module."
-fi
-
-additional=$(field_value "Additional modules")
-additional=$(printf '%s' "$additional" | sed 's/[[:space:]]*$//')
-additional_norm=$(printf '%s' "$additional" | tr '[:upper:]' '[:lower:]')
-
-declare -A extra=()
-if [ -n "$additional" ] && [ "$additional_norm" != none ]; then
-  IFS=',' read -r -a extra_items <<<"$additional"
-  for item in "${extra_items[@]}"; do
-    item=$(printf '%s' "$item" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
-    [ -z "$item" ] && continue
-    if ! known_scope "$item"; then
-      policy_warn "Additional module \"${item}\" is not a released module path or contrib."
-    fi
-    extra["$item"]=1
-  done
+  policy_error "Module \"${primary}\" is not a released module path or contrib. Example and benchmark directories use the parent module."
 fi
 
 if [ -z "$(field_value "Breaking changes")" ]; then
@@ -242,30 +228,32 @@ if [ -n "$depends" ] && [ "$depends_norm" != none ]; then
   done < <(printf '%s\n' "$depends" | grep -Eo '#[0-9]+' | tr -d '#' | sort -u)
 fi
 
-declare -A modules_hit=()
 declare -A scopes_hit=()
 while IFS= read -r file; do
   [ -z "$file" ] && continue
   scope=$(category_for_path "$file")
   if [ -z "$scope" ]; then
-    policy_warn "Could not assign \"${file}\" to a module. Mention it in the summary if it is intentional."
+    policy_error "Could not assign \"${file}\" to a module or contrib."
     continue
   fi
   scopes_hit["$scope"]=1
-  if [ -f "$scope/go.mod" ]; then
-    modules_hit["$scope"]=1
-  fi
-  if [ -n "$primary" ] && [ "$scope" != "$primary" ] && [ -z "${extra[$scope]:-}" ]; then
-    policy_warn "\"${file}\" is outside the primary module (${primary}). List it under Additional modules or move it to its own pull request."
-  fi
 done <"$FILES_FILE"
 
-module_count=0
-for _m in "${!modules_hit[@]}"; do
-  module_count=$((module_count + 1))
+scope_count=0
+scope_list=""
+only_scope=""
+for _s in "${!scopes_hit[@]}"; do
+  scope_count=$((scope_count + 1))
+  scope_list="${scope_list}${_s}, "
+  only_scope=$_s
 done
-if [ "$module_count" -gt 1 ] && { [ -z "$additional" ] || [ "$additional_norm" = none ]; }; then
-  policy_warn "This pull request changes ${module_count} modules but Additional modules is None. Use one pull request per module unless you explain the grouping."
+scope_list=${scope_list%, }
+if [ "$scope_count" -gt 1 ]; then
+  policy_error "This pull request changes more than one scope (${scope_list}). Open one pull request per module. A rename that crosses those scopes needs the same split."
+elif [ "$scope_count" -eq 1 ] && [ -n "$primary" ] && [ "$primary" != "$only_scope" ]; then
+  policy_error "Module is ${primary}, but the changed files belong to ${only_scope}."
+elif [ "$scope_count" -eq 1 ] && [ -n "$title_scope" ] && [ "$title_scope" != "$only_scope" ]; then
+  policy_error "Title prefix is ${title_scope}, but the changed files belong to ${only_scope}."
 fi
 
 gomod_changed=0
@@ -277,7 +265,7 @@ if [ "$gomod_changed" -eq 1 ] && { [ -z "$depends" ] || [ "$depends_norm" = none
 fi
 
 if [ -n "$primary" ] && [ -n "$title_scope" ] && [ "$title_scope" != "$primary" ]; then
-  policy_warn "Title prefix (${title_scope}) and primary module (${primary}) differ. Use the primary module as the prefix unless you mean both."
+  policy_error "Title prefix (${title_scope}) and module (${primary}) differ."
 fi
 
 if [ "$errors" -gt 0 ]; then
