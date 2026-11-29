@@ -3,7 +3,7 @@
 [![Go Reference](https://pkg.go.dev/badge/rivaas.dev/app.svg)](https://pkg.go.dev/rivaas.dev/app)
 [![Go Report Card](https://goreportcard.com/badge/rivaas.dev/app)](https://goreportcard.com/report/rivaas.dev/app)
 [![Coverage](https://codecov.io/gh/rivaas-dev/rivaas/branch/main/graph/badge.svg?component=module_app)](https://codecov.io/gh/rivaas-dev/rivaas)
-[![Go Version](https://img.shields.io/badge/go-%3E%3D1.25-blue)](https://golang.org/dl/)
+[![Go Version](https://img.shields.io/badge/go-%3E%3D1.27-blue)](https://golang.org/dl/)
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](../LICENSE)
 
 A batteries-included web framework built on the Rivaas router with integrated observability, lifecycle management, and sensible defaults for building production-ready applications.
@@ -29,7 +29,7 @@ A batteries-included web framework built on the Rivaas router with integrated ob
 go get rivaas.dev/app
 ```
 
-Requires Go 1.25+
+Requires Go 1.27 or later. The binding method signatures are unchanged. Users on Go 1.25 or 1.26 must upgrade their toolchain before using this module. Other Rivaas modules still build with Go 1.25 or later.
 
 ## Quick Start
 

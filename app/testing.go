@@ -106,7 +106,12 @@ func (a *App) Test(ctx context.Context, req *http.Request, opts ...TestOption) (
 
 	select {
 	case <-done:
-		// Request completed
+		// Both channels can be ready when the context was already canceled.
+		// select would then choose at random, so check the context first.
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("request timeout: %w", err)
+		}
+
 		return recorder.Result(), nil
 	case <-ctx.Done():
 		return nil, fmt.Errorf("request timeout: %w", ctx.Err())

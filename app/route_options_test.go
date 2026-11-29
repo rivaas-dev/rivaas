@@ -15,7 +15,6 @@
 package app
 
 import (
-	"context"
 	"errors"
 	"testing"
 
@@ -104,10 +103,7 @@ func TestStart_FailsWhenRouteValidationErrorsExist(t *testing.T) {
 	a := MustNew(WithServiceName("test"), WithServiceVersion("1.0.0"))
 	a.GET("/invalid", func(c *Context) {}, nil)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	err := a.Start(ctx)
+	err := a.Start(t.Context())
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "route validation failed")
 	assert.Contains(t, err.Error(), "route option at index 0 cannot be nil")

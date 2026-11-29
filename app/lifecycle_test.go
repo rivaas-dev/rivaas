@@ -142,7 +142,6 @@ func TestLifecycleHooks_NilCallbacksReturnError(t *testing.T) {
 	}
 
 	for _, tt := range tests {
-		tt := tt
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			a := MustNew(WithServiceName("test"), WithServiceVersion("1.0.0"))

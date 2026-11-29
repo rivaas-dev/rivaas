@@ -50,7 +50,7 @@ func BenchmarkBind(b *testing.B) {
 	}
 }
 
-func BenchmarkBind_Generic(b *testing.B) {
+func BenchmarkBindAs(b *testing.B) {
 	body := map[string]any{
 		"name":  "Alice",
 		"email": "alice@example.com",
@@ -67,7 +67,7 @@ func BenchmarkBind_Generic(b *testing.B) {
 
 	for b.Loop() {
 		c.ResetBinding()
-		_, bindErr := Bind[benchRequest](c)
+		_, bindErr := c.BindAs[benchRequest]()
 		if bindErr != nil {
 			b.Fatal(bindErr)
 		}
@@ -98,6 +98,29 @@ func BenchmarkBindOnly(b *testing.B) {
 	}
 }
 
+func BenchmarkBindOnlyAs(b *testing.B) {
+	body := map[string]any{
+		"name":  "Alice",
+		"email": "alice@example.com",
+		"age":   30,
+	}
+
+	c, err := TestContextWithBody("POST", "/test", body)
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	b.ResetTimer()
+	b.ReportAllocs()
+
+	for b.Loop() {
+		c.ResetBinding()
+		if _, bindErr := c.BindOnlyAs[benchRequest](); bindErr != nil {
+			b.Fatal(bindErr)
+		}
+	}
+}
+
 func BenchmarkMustBind(b *testing.B) {
 	body := map[string]any{
 		"name":  "Alice",
@@ -118,6 +141,29 @@ func BenchmarkMustBind(b *testing.B) {
 		var req benchRequest
 		if !c.MustBind(&req) {
 			b.Fatal("MustBind failed")
+		}
+	}
+}
+
+func BenchmarkMustBindAs(b *testing.B) {
+	body := map[string]any{
+		"name":  "Alice",
+		"email": "alice@example.com",
+		"age":   30,
+	}
+
+	c, err := TestContextWithBody("POST", "/test", body)
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	b.ResetTimer()
+	b.ReportAllocs()
+
+	for b.Loop() {
+		c.ResetBinding()
+		if _, ok := c.MustBindAs[benchRequest](); !ok {
+			b.Fatal("MustBindAs failed")
 		}
 	}
 }

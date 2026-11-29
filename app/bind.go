@@ -14,34 +14,33 @@
 
 package app
 
-// Bind binds request data to type T and validates it.
-// This is the recommended way to bind requests with type safety.
+// BindAs binds request data to T and validates it.
+// T must be a struct or a map. Write the type argument explicitly.
+// It cannot be inferred from the call.
 //
-// Bind automatically:
-//   - Detects Content-Type and binds from appropriate sources
-//   - Binds path, query, header, and cookie parameters based on struct tags
-//   - Validates the bound struct using the configured strategy
-//   - Tracks field presence for partial validation support
+// BindAs uses the same binding and validation as [Context.Bind].
+// [Context.Bind] writes into an existing value. BindAs returns the
+// value. On failure it returns the zero value of T and a non-nil error.
 //
-// Errors:
-//   - [binding.ErrOutMustBePointer]: T is not a struct type
-//   - [binding.ErrUnsupportedContentType]: Content-Type not supported
-//   - [validation.Error]: validation failed (one or more field errors)
+// It returns [binding.ErrOutMustBePointer] when T is not a struct or map.
+// It returns [binding.ErrUnsupportedContentType] when the Content-Type
+// is not supported, and [validation.Error] when validation fails.
+//
+// A generic method cannot implement an interface method.
 //
 // Example:
 //
-//	req, err := app.Bind[CreateUserRequest](c)
+//	req, err := c.BindAs[CreateUserRequest]()
 //	if err != nil {
 //	    c.Fail(err)
 //	    return
 //	}
-//	// req is of type CreateUserRequest
 //
-// With options (e.g. PATCH with partial validation, or strict unknown-field rejection):
+// With options:
 //
-//	req, err := app.Bind[CreateUserRequest](c, app.WithStrict())
-//	req, err := app.Bind[UpdateUserRequest](c, app.WithPartial())
-func Bind[T any](c *Context, opts ...BindOption) (T, error) {
+//	req, err := c.BindAs[CreateUserRequest](app.WithStrict())
+//	req, err := c.BindAs[UpdateUserRequest](app.WithPartial())
+func (c *Context) BindAs[T any](opts ...BindOption) (T, error) {
 	var out T
 	if err := c.Bind(&out, opts...); err != nil {
 		var zero T
@@ -50,19 +49,25 @@ func Bind[T any](c *Context, opts ...BindOption) (T, error) {
 	return out, nil
 }
 
-// MustBind binds and validates, writing an error response on failure.
-// Returns the bound value and true if successful.
+// MustBindAs binds and validates T, and writes an error response on failure.
+// It returns the bound value and true when binding and validation succeed.
+// On failure it writes the error response, returns the zero value of T,
+// and returns false.
 //
-// MustBind eliminates boilerplate error handling for the common case.
+// T must be a struct or a map. Write the type argument explicitly.
+// It cannot be inferred from the call.
+//
+// MustBindAs uses the same behavior as [Context.MustBind].
+// [Context.MustBind] writes into an existing value.
+// A generic method cannot implement an interface method.
 //
 // Example:
 //
-//	req, ok := app.MustBind[CreateUserRequest](c)
+//	req, ok := c.MustBindAs[CreateUserRequest]()
 //	if !ok {
 //	    return // Error already written
 //	}
-//	// req is of type CreateUserRequest
-func MustBind[T any](c *Context, opts ...BindOption) (T, bool) {
+func (c *Context) MustBindAs[T any](opts ...BindOption) (T, bool) {
 	var out T
 	if !c.MustBind(&out, opts...) {
 		var zero T
@@ -71,26 +76,59 @@ func MustBind[T any](c *Context, opts ...BindOption) (T, bool) {
 	return out, true
 }
 
-// BindOnly binds request data to type T without validation.
-// Use when you need fine-grained control over the bind/validate lifecycle.
+// BindOnlyAs binds request data to T without validation.
+// T must be a struct or a map. Write the type argument explicitly.
+// It cannot be inferred from the call.
+//
+// BindOnlyAs uses the same binding as [Context.BindOnly].
+// [Context.BindOnly] writes into an existing value. BindOnlyAs returns
+// the value. On failure it returns the zero value of T and a non-nil error.
+// Call [Context.Validate] when you are ready to validate.
+//
+// It returns [binding.ErrOutMustBePointer] when T is not a struct or map,
+// and [binding.ErrUnsupportedContentType] when the Content-Type is not
+// supported.
+//
+// A generic method cannot implement an interface method.
 //
 // Example:
 //
-//	req, err := app.BindOnly[Request](c)
+//	req, err := c.BindOnlyAs[Request]()
 //	if err != nil {
 //	    c.Fail(err)
 //	    return
 //	}
-//	req.Normalize() // Custom processing
+//	req.Normalize()
 //	if err := c.Validate(&req); err != nil {
 //	    c.Fail(err)
 //	    return
 //	}
-func BindOnly[T any](c *Context, opts ...BindOption) (T, error) {
+func (c *Context) BindOnlyAs[T any](opts ...BindOption) (T, error) {
 	var out T
 	if err := c.BindOnly(&out, opts...); err != nil {
 		var zero T
 		return zero, err
 	}
 	return out, nil
+}
+
+// Bind binds request data to type T and validates it.
+//
+// Deprecated: Use [Context.BindAs] instead.
+func Bind[T any](c *Context, opts ...BindOption) (T, error) {
+	return c.BindAs[T](opts...)
+}
+
+// MustBind binds and validates T, and writes an error response on failure.
+//
+// Deprecated: Use [Context.MustBindAs] instead.
+func MustBind[T any](c *Context, opts ...BindOption) (T, bool) {
+	return c.MustBindAs[T](opts...)
+}
+
+// BindOnly binds request data to type T without validation.
+//
+// Deprecated: Use [Context.BindOnlyAs] instead.
+func BindOnly[T any](c *Context, opts ...BindOption) (T, error) {
+	return c.BindOnlyAs[T](opts...)
 }

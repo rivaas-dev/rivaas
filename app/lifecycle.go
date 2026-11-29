@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sync"
 
 	"rivaas.dev/router/route"
@@ -287,8 +288,8 @@ func (a *App) executeShutdownHooks(ctx context.Context) {
 	a.hooks.mu.Unlock()
 
 	// Execute in reverse order (LIFO)
-	for i := len(hooks) - 1; i >= 0; i-- {
-		hooks[i](ctx)
+	for _, hook := range slices.Backward(hooks) {
+		hook(ctx)
 	}
 }
 

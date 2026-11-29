@@ -38,8 +38,7 @@ func FuzzConfigValidation(f *testing.F) {
 		)
 		// Either succeeds or returns structured error
 		if err != nil {
-			var ce *ConfigErrors
-			if !errors.As(err, &ce) {
+			if _, ok := errors.AsType[*ConfigErrors](err); !ok {
 				t.Errorf("expected ConfigErrors, got %T: %v", err, err)
 			}
 		}
@@ -66,8 +65,7 @@ func FuzzServerTimeouts(f *testing.F) {
 		)
 		// Should handle any duration gracefully
 		if err != nil {
-			var ce *ConfigErrors
-			if !errors.As(err, &ce) {
+			if _, ok := errors.AsType[*ConfigErrors](err); !ok {
 				t.Errorf("expected ConfigErrors, got %T: %v", err, err)
 			}
 		}
@@ -88,8 +86,7 @@ func FuzzServiceName(f *testing.F) {
 		)
 		// Should either succeed or return ConfigErrors
 		if err != nil {
-			var ce *ConfigErrors
-			if !errors.As(err, &ce) {
+			if _, ok := errors.AsType[*ConfigErrors](err); !ok {
 				t.Errorf("expected ConfigErrors, got %T: %v", err, err)
 			}
 		}

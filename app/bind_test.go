@@ -90,7 +90,7 @@ func TestBind(t *testing.T) {
 			c, err := TestContextWithBody("POST", "/test", tt.body)
 			require.NoError(t, err)
 
-			req, err := Bind[testBindRequest](c)
+			req, err := Bind[testBindRequest](c) //nolint:staticcheck // deprecated wrapper must keep working
 
 			if tt.wantErr {
 				assert.Error(t, err)
@@ -141,7 +141,7 @@ func TestBind_WithStrict(t *testing.T) {
 			c, err := TestContextWithBody("POST", "/test", tt.body)
 			require.NoError(t, err)
 
-			req, err := Bind[testBindRequest](c, WithStrict())
+			req, err := Bind[testBindRequest](c, WithStrict()) //nolint:staticcheck // deprecated wrapper must keep working
 
 			if tt.wantErr {
 				assert.Error(t, err)
@@ -196,7 +196,7 @@ func TestBind_WithPartial(t *testing.T) {
 			c, err := TestContextWithBody("PATCH", "/test", tt.body)
 			require.NoError(t, err)
 
-			_, err = Bind[updateRequest](c, WithPartial())
+			_, err = Bind[updateRequest](c, WithPartial()) //nolint:staticcheck // deprecated wrapper must keep working
 
 			if tt.wantErr {
 				assert.Error(t, err)
@@ -240,7 +240,7 @@ func TestMustBind(t *testing.T) {
 			c, err := TestContextWithBody("POST", "/test", tt.body)
 			require.NoError(t, err)
 
-			req, ok := MustBind[testBindRequest](c)
+			req, ok := MustBind[testBindRequest](c) //nolint:staticcheck // deprecated wrapper must keep working
 
 			assert.Equal(t, tt.wantOK, ok)
 			if ok {
@@ -278,7 +278,7 @@ func TestBindOnly(t *testing.T) {
 			c, err := TestContextWithBody("POST", "/test", tt.body)
 			require.NoError(t, err)
 
-			req, err := BindOnly[testBindRequest](c)
+			req, err := BindOnly[testBindRequest](c) //nolint:staticcheck // deprecated wrapper must keep working
 
 			if tt.wantErr {
 				assert.Error(t, err)
@@ -305,7 +305,7 @@ func TestMustBind_WithPartial(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	req, ok := MustBind[updateRequest](c, WithPartial())
+	req, ok := MustBind[updateRequest](c, WithPartial()) //nolint:staticcheck // deprecated wrapper must keep working
 	require.True(t, ok)
 	assert.NotNil(t, req.Name)
 	assert.Equal(t, "Alice", *req.Name)
@@ -321,7 +321,7 @@ func TestMustBind_WithStrict(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	req, ok := MustBind[testBindRequest](c, WithStrict())
+	req, ok := MustBind[testBindRequest](c, WithStrict()) //nolint:staticcheck // deprecated wrapper must keep working
 	require.True(t, ok)
 	assert.Equal(t, "Alice", req.Name)
 }

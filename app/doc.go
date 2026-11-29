@@ -240,10 +240,10 @@
 //	    c.JSON(http.StatusCreated, user)
 //	})
 //
-// Or using the type-safe generic API:
+// Or return a typed value with the generic API:
 //
 //	app.POST("/users", func(c *app.Context) {
-//	    req, ok := app.MustBind[CreateUserRequest](c)
+//	    req, ok := c.MustBindAs[CreateUserRequest]()
 //	    if !ok {
 //	        return // Error already written
 //	    }
@@ -261,11 +261,16 @@
 //   - [Context.BindOnly]: Bind without validation (for advanced use)
 //   - [Context.Validate]: Validate only (after BindOnly); accepts [ValidateOption] for app-scoped options
 //
-// Generic type-safe variants:
+// Generic methods return a typed value. The type argument is explicit.
+// [Context.Bind] still writes into an existing value. Both use the same
+// binding and validation.
 //
-//   - [Bind]: Type-safe binding with generics
-//   - [MustBind]: Type-safe Must pattern
-//   - [BindOnly]: Bind without validation (for advanced use)
+//   - [Context.BindAs]: Bind and validate, returning a typed value
+//   - [Context.MustBindAs]: Bind and validate, write the error on failure
+//   - [Context.BindOnlyAs]: Bind without validation, returning a typed value
+//
+// [Bind], [MustBind], and [BindOnly] are deprecated package-level wrappers.
+// They still work. New code should call the Context methods.
 //
 // Options for customization. Bind and Validate options must not be nil; passing a nil option returns an error.
 //
@@ -280,7 +285,7 @@
 // Example with options:
 //
 //	app.PATCH("/users/:id", func(c *app.Context) {
-//	    req, ok := app.MustBind[UpdateUserRequest](c, app.WithPartial())
+//	    req, ok := c.MustBindAs[UpdateUserRequest](app.WithPartial())
 //	    if !ok {
 //	        return
 //	    }
