@@ -1,6 +1,6 @@
 module example-request-id
 
-go 1.25.0
+go 1.26.0
 
 require (
 	rivaas.dev/middleware/accesslog v0.0.0
@@ -11,9 +11,9 @@ require (
 require (
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/kr/text v0.2.0 // indirect
-	github.com/oklog/ulid/v2 v2.1.1 // indirect
-	golang.org/x/net v0.52.0 // indirect
-	golang.org/x/text v0.35.0 // indirect
+	github.com/oklog/ulid/v2 v2.1.2 // indirect
+	golang.org/x/net v0.63.0 // indirect
+	golang.org/x/text v0.44.0 // indirect
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 )
 
