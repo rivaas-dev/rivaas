@@ -547,6 +547,38 @@ ensure_state_file() {
   printf '%s\n' "$f"
 }
 
+# 0 and one module id when this branch belongs to exactly one prepared plan.
+# 1 when no plan records this branch, so a normal module commit is still available.
+# 2 when the branch maps to several modules or to a grouped plan.
+prepared_branch_module() {
+  local branch file any ids n id_count
+  branch=$("$GIT" rev-parse --abbrev-ref HEAD 2>/dev/null) || return 1
+  [ "$branch" != HEAD ] || return 1
+  file=$(state_file)
+  [ -f "$file" ] || return 1
+  any=$("$JQ" -r --arg branch "$branch" '[.issues[]?.plans[]? | select(.branch == $branch)] | length' "$file")
+  [ "${any:-0}" -gt 0 ] || return 1
+  ids=$("$JQ" -r --arg branch "$branch" '
+    [.issues[]?.plans[]?
+      | select(.branch == $branch)
+      | select(((.modules // []) | length) == 1)
+      | .modules[0]] | unique | .[]
+  ' "$file")
+  n=$(printf '%s\n' "$ids" | sed '/^$/d' | grep -c . || true)
+  if [ "$n" -ne 1 ]; then
+    ui_error "Branch ${branch} does not map to one module. No commit was created."
+    return 2
+  fi
+  id_count=$("$JQ" -r --arg branch "$branch" '
+    [.issues[]?.plans[]? | select(.branch == $branch) | .id] | unique | length
+  ' "$file")
+  if [ "${id_count:-0}" -ne 1 ]; then
+    ui_error "Branch ${branch} is recorded under more than one plan. No commit was created."
+    return 2
+  fi
+  printf '%s\n' "$ids"
+}
+
 # ---- module dependency graph ----
 
 declare -gA RIVAAS_MODPATH=()
@@ -763,21 +795,48 @@ remote_tag_list() {
   printf '%s\n' "$file"
 }
 
+# JSON for a go.mod blob. The working tree file is not read.
+mod_json_at() {
+  local rev="$1"
+  local path="$2"
+  local tmp code
+  "$GIT" cat-file -e "${rev}:${path}" 2>/dev/null || return 1
+  tmp=$(mktemp)
+  if ! "$GIT" show "${rev}:${path}" >"$tmp"; then
+    rm -f -- "$tmp"
+    return 1
+  fi
+  "$GOCMD" mod edit -json "$tmp" >"${tmp}.json"
+  code=$?
+  if [ "$code" -eq 0 ]; then
+    cat "${tmp}.json"
+  fi
+  rm -f -- "$tmp" "${tmp}.json"
+  return "$code"
+}
+
 # 0 and REQ_VERSION set. 1 missing require. 2 unreadable. 3 not a release tag.
-# go mod edit -json reads the file and does not download or rewrite it.
+# CONSUMER_REV and DEP_REV are commits. Uncommitted go.mod edits are ignored.
+# go mod edit -json reads a temporary copy and does not download modules.
 required_version() {
   local primary="$1"
   local unit="$2"
+  local consumer_rev="${3:-HEAD}"
+  local dep_rev="${4:-$consumer_rev}"
   local dep_json path cons_json
   REQ_VERSION=""
-  [ -f "$primary/go.mod" ] || return 0
   [ "$primary" = "$unit" ] && return 0
-  [ -f "$unit/go.mod" ] || return 2
   command -v "$GOCMD" >/dev/null 2>&1 || return 2
-  dep_json=$("$GOCMD" mod edit -json "$unit/go.mod") || return 2
+  "$GIT" cat-file -e "${consumer_rev}^{commit}" 2>/dev/null || return 2
+  "$GIT" cat-file -e "${dep_rev}^{commit}" 2>/dev/null || return 2
+  if ! dep_json=$(mod_json_at "$dep_rev" "$unit/go.mod"); then
+    return 2
+  fi
   path=$(printf '%s' "$dep_json" | "$JQ" -r '.Module.Path // empty')
   [ -n "$path" ] || return 2
-  cons_json=$("$GOCMD" mod edit -json "$primary/go.mod") || return 2
+  if ! cons_json=$(mod_json_at "$consumer_rev" "$primary/go.mod"); then
+    return 2
+  fi
   REQ_VERSION=$(printf '%s' "$cons_json" | "$JQ" -r --arg p "$path" '[.Require[]? | select(.Path == $p) | .Version][0] // empty')
   [ -n "$REQ_VERSION" ] || return 1
   if ! printf '%s\n' "$REQ_VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then

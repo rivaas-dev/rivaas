@@ -6,6 +6,8 @@ set -uo pipefail
 script_dir=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=lib.sh
 source "$script_dir/lib.sh"
+# shellcheck source=ai.sh
+source "$script_dir/ai.sh"
 
 GH="${GH:-gh}"
 STATE_LOCK_HELD=""
@@ -404,143 +406,43 @@ other_checkout() {
   return 1
 }
 
-recovery_file() {
+recovery_marker() {
   printf '%s\n' "$(dirname -- "$(state_file)")/switch-recovery.json"
 }
 
-blob_hash() {
-  local path="$1"
-  if [ -e "$path" ] || [ -L "$path" ]; then
-    "$GIT" hash-object -- "$path"
-  else
-    printf '%s\n' "-"
-  fi
-}
-
-index_hash() {
-  local path="$1"
-  local line
-  line=$("$GIT" ls-files -s -- "$path" | awk 'NR == 1 { print $2 }')
-  if [ -n "$line" ]; then
-    printf '%s\n' "$line"
-  else
-    printf '%s\n' "-"
-  fi
-}
-
-write_intent_line() {
-  local out="$1"
-  local path="$2"
-  printf '%s\t%s\t%s\0' "$(blob_hash "$path")" "$(index_hash "$path")" "$path" >>"$out"
-}
-
-# NUL records: worktree hash, index hash, path. Hashes are content, not diffs.
-record_intent() {
-  local out="$1"
-  local raw rec xy path
-  : >"$out"
-  raw=$(mktemp)
-  "$GIT" status --porcelain=v1 -z -uall >"$raw" || true
-  while IFS= read -r -d '' rec; do
-    [ -n "$rec" ] || continue
-    xy=${rec:0:2}
-    path=${rec:3}
-    case "$xy" in
-      R*|C*)
-        write_intent_line "$out" "$path"
-        IFS= read -r -d '' path || break
-        write_intent_line "$out" "$path"
-        ;;
-      *) write_intent_line "$out" "$path" ;;
-    esac
-  done <"$raw"
-  rm -f -- "$raw"
-}
-
-# 0 when every recorded path still has the same worktree bytes and index blob.
-# An untracked file that the target commit already contains may become tracked.
-intent_matches() {
-  local file="$1"
-  local rec work index rest got_work got_index path
-  while IFS= read -r -d '' rec; do
-    [ -n "$rec" ] || continue
-    work=${rec%%$'\t'*}
-    rest=${rec#*$'\t'}
-    index=${rest%%$'\t'*}
-    path=${rest#*$'\t'}
-    got_work=$(blob_hash "$path")
-    got_index=$(index_hash "$path")
-    if [ "$got_work" != "$work" ]; then
-      ui_error "Contents of ${path} changed during the branch switch."
-      return 1
-    fi
-    if [ "$got_index" != "$index" ]; then
-      if [ "$index" = "-" ] && [ "$got_index" = "$got_work" ]; then
-        continue
-      fi
-      ui_error "Index entry for ${path} changed during the branch switch."
-      return 1
-    fi
-  done <"$file"
-}
-
-drop_our_stash() {
-  local sha="$1"
-  local top
-  top=$("$GIT" rev-parse --verify --quiet refs/stash || true)
-  if [ -n "$top" ] && [ "$top" = "$sha" ]; then
-    "$GIT" stash drop >/dev/null
-  fi
-}
-
-# Reapply our stash onto a clean tree. On failure the stash is kept.
-apply_our_stash() {
-  local sha="$1"
-  local intent="$2"
-  local head
-  head=$("$GIT" rev-parse HEAD)
-  if [ -n "$("$GIT" status --porcelain=v1 -uall)" ]; then
-    ui_error "The working tree is dirty, so stash ${sha} was not applied."
-    return 1
-  fi
-  if "$GIT" stash apply --index && intent_matches "$intent"; then
-    drop_our_stash "$sha"
-    return 0
-  fi
-  "$GIT" reset --hard "$head" >/dev/null
-  "$GIT" clean -fd >/dev/null
-  ui_error "Stash ${sha} did not apply cleanly. It was kept. The working tree was reset to ${head}."
-  return 1
-}
-
-resume_interrupted_switch() {
-  local marker stash
-  marker=$(recovery_file)
+# An older prepare left a stash record. Leave the file and the stash alone.
+refuse_legacy_recovery() {
+  local marker stash from to
+  marker=$(recovery_marker)
   [ -f "$marker" ] || return 0
-  stash=$("$JQ" -r '.stash // empty' "$marker")
-  if [ -z "$stash" ] || ! "$GIT" cat-file -e "${stash}^{commit}" 2>/dev/null; then
-    die "A previous branch switch was interrupted, but its stash is missing. Recovery file: ${marker}. Nothing was reset."
-  fi
-  local intent
-  intent=$(mktemp)
-  : >"$intent"
-  ui_warn "Reapplying changes saved by an interrupted branch switch."
-  if ! apply_our_stash "$stash" "$intent"; then
-    rm -f -- "$intent"
-    die "The interrupted switch is still in stash ${stash}. Recovery file: ${marker}. Run: git stash apply --index"
-  fi
-  rm -f -- "$marker" "$intent"
-  ui_ok "Stashed changes are restored on $(${GIT} rev-parse --abbrev-ref HEAD)."
+  stash=$("$JQ" -r '.stash // "unknown"' "$marker" 2>/dev/null || printf 'unknown')
+  from=$("$JQ" -r '.from_branch // "unknown"' "$marker" 2>/dev/null || printf 'unknown')
+  to=$("$JQ" -r '.to_branch // "unknown"' "$marker" 2>/dev/null || printf 'unknown')
+  die "A previous version of this tool left ${marker}. It was not deleted or applied. Stash ${stash} was saved while leaving ${from} for ${to}. Restore it yourself with: git stash apply --index ${stash}. Remove ${marker} only after the working tree looks right. Nothing was switched, reset, or cleaned."
 }
 
-# Check out branch in this directory. Create it at start when it does not exist.
-# Stash only when Git refuses the switch, and only drop the stash after the
-# same staged, unstaged, and untracked contents are back.
+# Ignored files that a checkout would replace. Git does not always refuse those.
+ignored_switch_conflicts() {
+  local target="$1"
+  local path
+  while IFS= read -r path; do
+    [ -n "$path" ] || continue
+    if [ -e "$path" ] || [ -L "$path" ]; then
+      if "$GIT" check-ignore -q -- "$path"; then
+        printf '%s\n' "$path"
+      fi
+    fi
+  done < <("$GIT" diff --name-only HEAD "$target")
+}
+
+# Check out branch in this directory. Create it at start only when start is the
+# verified published default branch. Git decides whether local edits can travel.
+# This function does not stash, reset, clean, or drop anything.
 switch_to_branch() {
   local branch="$1"
   local start="${2:-}"
-  resume_interrupted_switch
-  local current elsewhere exists=0
+  refuse_legacy_recovery
+  local current elsewhere exists=0 target err conflict
   current=$("$GIT" rev-parse --abbrev-ref HEAD)
   if [ "$current" = HEAD ]; then
     die "Detached HEAD. Check out a branch first. Nothing was changed."
@@ -554,96 +456,38 @@ switch_to_branch() {
   fi
   if "$GIT" show-ref --verify --quiet "refs/heads/${branch}"; then
     exists=1
-  elif [ -z "$start" ] || ! "$GIT" cat-file -e "${start}^{commit}" 2>/dev/null; then
-    die "Branch ${branch} does not exist and there is no base commit to create it from."
-  fi
-  local intent
-  intent=$(mktemp)
-  record_intent "$intent"
-  local dirty=0
-  [ -s "$intent" ] && dirty=1
-
-  try_switch() {
-    if [ "$exists" -eq 1 ]; then
-      "$GIT" switch --no-guess "$branch"
-    else
-      "$GIT" switch --no-track -c "$branch" "$start"
+    target=$("$GIT" rev-parse "refs/heads/${branch}")
+  else
+    if [ -z "$start" ] || ! "$GIT" cat-file -e "${start}^{commit}" 2>/dev/null; then
+      die "Branch ${branch} does not exist and there is no published base commit to create it from."
     fi
-  }
-
-  if [ "$dirty" -eq 0 ]; then
-    try_switch || die "Could not check out ${branch}. The working tree was clean and was not changed."
-    rm -f -- "$intent"
-    return 0
-  fi
-  if try_switch; then
-    if intent_matches "$intent"; then
-      rm -f -- "$intent"
-      return 0
+    if [ "${BASE_FETCH_STATUS:-}" != ok ] || [ -z "${BASE_REMOTE_SHA:-}" ] || [ "$start" != "$BASE_REMOTE_SHA" ]; then
+      die "Refusing to create ${branch} from the current checkout. New module branches start at the verified published ${BASE_BRANCH:-default} branch. Nothing was checked out."
     fi
-    ui_error "Checking out ${branch} changed local edits. Returning to ${current}."
-    "$GIT" switch --no-guess "$current" || die "Could not return to ${current}. You are on ${branch}. Review git status before retrying."
-    rm -f -- "$intent"
-    die "Stayed on ${current}. Nothing was committed. Review git status, then retry."
+    target=$start
   fi
-
-  local from_sha stash_sha marker
-  from_sha=$("$GIT" rev-parse HEAD)
-  if ! "$GIT" stash push --include-untracked -m "rivaas-pr: preserve work while switching to ${branch}" >/dev/null; then
-    rm -f -- "$intent"
-    die "Could not stash local changes, so ${branch} was not checked out. Your files were left as they are."
+  conflict=$(ignored_switch_conflicts "$target")
+  if [ -n "$conflict" ]; then
+    ui_error "Checking out ${branch} would overwrite ignored files:"
+    printf '%s\n' "$conflict" >&2
+    die "Move those files aside, then retry. Nothing was switched."
   fi
-  if [ -n "$("$GIT" status --porcelain=v1 -uall)" ]; then
-    stash_sha=$("$GIT" rev-parse --verify --quiet refs/stash || true)
-    if [ -n "$stash_sha" ] && "$GIT" stash apply --index >/dev/null 2>&1; then
-      drop_our_stash "$stash_sha"
-      stash_sha=""
+  err=$(mktemp)
+  if [ "$exists" -eq 1 ]; then
+    "$GIT" switch --no-guess "$branch" >"$err" 2>&1
+  else
+    "$GIT" switch --no-track -c "$branch" "$start" >"$err" 2>&1
+  fi
+  if [ "$?" -ne 0 ]; then
+    ui_error "Could not check out ${branch}."
+    if [ -s "$err" ]; then
+      ui_info "Git error:"
+      cat "$err" >&2
     fi
-    rm -f -- "$intent"
-    if [ -n "$stash_sha" ]; then
-      die "Some local files could not be stashed, so ${branch} was not checked out. Your changes are in stash ${stash_sha}. Run: git stash apply --index"
-    fi
-    die "Some local files could not be stashed, so ${branch} was not checked out. Review git status."
+    rm -f -- "$err"
+    die "Local changes were left as they are. Nothing was stashed, reset, or deleted. Move or commit the files Git named, then retry."
   fi
-  stash_sha=$("$GIT" rev-parse --verify refs/stash)
-  marker=$(recovery_file)
-  mkdir -p -- "$(dirname -- "$marker")"
-  "$JQ" -n \
-    --arg stash "$stash_sha" \
-    --arg from "$current" \
-    --arg from_sha "$from_sha" \
-    --arg to "$branch" \
-    '{stash: $stash, from_branch: $from, from_sha: $from_sha, to_branch: $to, phase: "stashed"}' \
-    >"$marker"
-
-  local switched=0
-  if try_switch; then
-    switched=1
-  fi
-  if [ "$switched" -ne 1 ]; then
-    if apply_our_stash "$stash_sha" "$intent"; then
-      rm -f -- "$marker" "$intent"
-    fi
-    die "Could not check out ${branch}. Local changes were restored on ${current} when the stash applied cleanly. If they were not, they remain in stash ${stash_sha}."
-  fi
-  if "$GIT" stash apply --index >/dev/null && intent_matches "$intent"; then
-    drop_our_stash "$stash_sha"
-    rm -f -- "$marker" "$intent"
-    return 0
-  fi
-  ui_warn "Local changes could not be applied onto ${branch} without losing staging. Restoring ${current}."
-  "$GIT" reset --hard HEAD >/dev/null
-  "$GIT" clean -fd >/dev/null
-  if ! "$GIT" switch --no-guess "$current"; then
-    rm -f -- "$intent"
-    die "Could not return to ${current}. Your changes are in stash ${stash_sha}. Recovery file: ${marker}. Run: git switch ${current} && git stash apply --index"
-  fi
-  if apply_our_stash "$stash_sha" "$intent"; then
-    rm -f -- "$marker" "$intent"
-    die "Could not move onto ${branch} without changing staged files. You are back on ${current} and the working tree matches what you had."
-  fi
-  rm -f -- "$intent"
-  die "Could not restore the working tree automatically. Your changes are in stash ${stash_sha}. You are on ${current}. Run: git stash apply --index"
+  rm -f -- "$err"
 }
 
 # Historical references used to be stored as plans with landed_commit set.
@@ -902,11 +746,16 @@ dependency_ref() {
     ui_warn "Dependency #${pr} (contrib) is not merged on the published default branch. The pull request stays a draft until it is."
     return 1
   fi
-  required_version "$primary" "$dep"
+  local dep_rev=HEAD
+  if [ -n "${DEP_READY_SHA:-}" ] && "$GIT" cat-file -e "${DEP_READY_SHA}:${dep}/go.mod" 2>/dev/null; then
+    dep_rev=$DEP_READY_SHA
+  fi
+  required_version "$primary" "$dep" HEAD "$dep_rev"
   req_code=$?
   if [ "$req_code" -ne 0 ] || [ -z "${REQ_VERSION:-}" ]; then
     case "$req_code" in
-      1) ui_warn "${primary}/go.mod does not require ${dep}. Add it, then set Depends on to #${pr} ${dep}/<version> before marking the draft ready." ;;
+      1) ui_warn "${primary}/go.mod does not require ${dep} in the committed revision. Add it and commit it, then set Depends on to #${pr} ${dep}/<version> before marking the draft ready." ;;
+      2) ui_warn "Could not read the committed go.mod for ${primary} or ${dep}. Uncommitted edits were not used. #${pr} was left out of Depends on." ;;
       3) ui_warn "${primary}/go.mod requires ${REQ_VERSION}, which is not a release tag. #${pr} was left out of Depends on." ;;
       *) ui_warn "Could not read the required version of ${dep} from ${primary}/go.mod. #${pr} was left out of Depends on." ;;
     esac
@@ -939,14 +788,21 @@ prepare_one_plan() {
   if ! selection_is_safe "${units[@]}"; then
     die "Cannot prepare ${id} for #${issue}. A rename or copy crosses a module boundary that is not part of this pull request. Nothing was checked out."
   fi
+  local start=""
   if "$GIT" show-ref --verify --quiet "refs/heads/${branch}"; then
-    local count
-    count=$("$GIT" rev-list --count "${base_sha}..${branch}" 2>/dev/null || printf '0')
+    local count_base count
+    count_base=${BASE_REMOTE_SHA:-$base_sha}
+    count=$("$GIT" rev-list --count "${count_base}..${branch}" 2>/dev/null || printf '0')
     if [ "$count" -gt 0 ]; then
       ui_info "Branch ${branch} already has ${count} commit(s). Checking it out without adding a commit."
     fi
+  else
+    if [ "${BASE_FETCH_STATUS:-}" != ok ] || [ -z "${BASE_REMOTE_SHA:-}" ]; then
+      die "Cannot create ${branch}. The published ${BASE_BRANCH:-default} branch is not verified (fetch status: ${BASE_FETCH_STATUS:-unknown}). Nothing was checked out."
+    fi
+    start=$BASE_REMOTE_SHA
   fi
-  switch_to_branch "$branch" "$base_sha"
+  switch_to_branch "$branch" "$start"
 }
 
 active_plan_ids() {
@@ -1882,6 +1738,60 @@ commit_choice_label() {
   printf '%s  %s%s\n' "$abbrev" "$subject" "$suffix"
 }
 
+# Module that should receive these historical commits.
+# One plan is used automatically. Several plans ask. File paths are not used.
+reference_module_for() {
+  local issue="$1"
+  local file branch ids n want
+  file=$(state_file)
+  [ -f "$file" ] || die "Issue #${issue} has no prepared module. Prepare one before referencing commits. Nothing was saved."
+  branch=$("$GIT" rev-parse --abbrev-ref HEAD 2>/dev/null || true)
+  if [ -n "$branch" ] && [ "$branch" != HEAD ]; then
+    ids=$("$JQ" -r --arg issue "$issue" --arg branch "$branch" '
+      [.issues[$issue].plans[]?
+        | select(.branch == $branch)
+        | select(((.modules // []) | length) == 1)
+        | .id] | unique | .[]
+    ' "$file")
+    n=$(printf '%s\n' "$ids" | sed '/^$/d' | grep -c . || true)
+    if [ "$n" -gt 1 ]; then
+      die "Branch ${branch} matches more than one module plan. No reference was saved."
+    fi
+    if [ "$n" -eq 1 ]; then
+      printf '%s\n' "$ids"
+      return 0
+    fi
+  fi
+  ids=$("$JQ" -r --arg issue "$issue" '
+    [.issues[$issue].plans[]? | select(((.modules // []) | length) == 1) | .id] | unique | .[]
+  ' "$file")
+  n=$(printf '%s\n' "$ids" | sed '/^$/d' | grep -c . || true)
+  if [ "$n" -eq 1 ]; then
+    printf '%s\n' "$ids"
+    return 0
+  fi
+  if [ "$n" -eq 0 ]; then
+    die "Issue #${issue} has no single-module plan. Prepare a module before referencing commits. Nothing was saved."
+  fi
+  if [ "${RIVAAS_NONINTERACTIVE:-}" = 1 ]; then
+    want=${RIVAAS_MODULES:-}
+    case "$want" in
+      *" "*|"") die "This issue has more than one module. Set RIVAAS_MODULES to the one module these commits belong to. Nothing was saved." ;;
+    esac
+    printf '%s\n' "$ids" | grep -Fxq "$want" || die "Module ${want} is not a plan for #${issue}. Nothing was saved."
+    printf '%s\n' "$want"
+    return 0
+  fi
+  ui_info "This issue has more than one module. Choose where these commits belong."
+  local -a choices=()
+  local picked
+  mapfile -t choices <<<"$ids"
+  picked=$(gum_choose one "Module for these related commits:" "${choices[@]}") || true
+  [ -n "$picked" ] || die "No module selected. References were not saved."
+  printf '%s\n' "$picked"
+}
+
+
 reference_commits() {
   local issue="$1"
   local base="$2"
@@ -1975,7 +1885,8 @@ reference_commits() {
     fi
   fi
 
-  local added subject abbrev committed obj
+  local dest_module added subject abbrev committed obj
+  dest_module=$(reference_module_for "$issue")
   added=$("$JQ" -n 'now | todate')
   local -a objects=()
   for sha in "${chosen[@]}"; do
@@ -1990,7 +1901,8 @@ reference_commits() {
       --arg status "$status" \
       --arg committed "$committed" \
       --arg added "$added" \
-      '{sha: $sha, subject: $subject, abbrev: $abbrev, status: $status, committed_at: $committed, added_at: $added}')
+      --arg module "$dest_module" \
+      '{sha: $sha, subject: $subject, abbrev: $abbrev, status: $status, committed_at: $committed, added_at: $added, module: $module}')
     objects+=("$obj")
   done
   local new_json
@@ -2002,20 +1914,29 @@ reference_commits() {
     | .issues[\$issue].title = \$title
     | .issues[\$issue].base = \$base
     | .issues[\$issue].references = (
-        (((.issues[\$issue].references // []) + \$new)
-        | reverse | unique_by(.sha) | reverse
-        | sort_by([.committed_at, .sha]) | reverse)
+        [(.issues[\$issue].references // [])[], \$new[]]
+        | group_by(.sha)
+        | map(reduce .[] as \$item ({};
+            .sha = \$item.sha
+            | .subject = (if (\$item.subject // \"\") != \"\" then \$item.subject else (.subject // \"\") end)
+            | .abbrev = (if (\$item.abbrev // \"\") != \"\" then \$item.abbrev else (.abbrev // \"\") end)
+            | .status = (if (\$item.status // \"\") != \"\" then \$item.status else (.status // \"\") end)
+            | .committed_at = (if (\$item.committed_at // \"\") != \"\" then \$item.committed_at else (.committed_at // \"\") end)
+            | .added_at = (if (.added_at // \"\") != \"\" then .added_at else (\$item.added_at // \"\") end)
+            | .module = (if (\$item.module // \"\") != \"\" then \$item.module else (.module // \"\") end)
+          ))
+        | sort_by([.committed_at, .sha]) | reverse
       )
     | .issues[\$issue] |= normalize_issue" \
     || die "Could not update local pull request state."
-  ui_ok "Referenced ${#chosen[@]} commit(s) on ${base} for #${issue}."
-  if ! sync_issue_references "$issue"; then
-    ui_warn "GitHub was not updated. The references remain in local state."
+  ui_ok "Referenced ${#chosen[@]} commit(s) on ${base} for ${dest_module} on #${issue}."
+  if ! sync_module_references "$issue" "$dest_module"; then
+    ui_warn "GitHub was not updated. The references remain in local state for ${dest_module}."
   elif [ "${SYNC_UPDATED:-0}" -gt 0 ]; then
-    ui_info "Updated the related commits section on ${SYNC_UPDATED} open pull request(s)."
+    ui_info "Updated the related commits section on the ${dest_module} pull request."
   fi
   if [ "${UNPUBLISHED_REFS:-0}" -gt 0 ]; then
-    ui_info "${UNPUBLISHED_REFS} reference(s) are not on the published default branch. They were not added to a pull request."
+    ui_info "${UNPUBLISHED_REFS} reference(s) were not added to the pull request. They remain in local state."
   fi
   ui_info "This did not create a commit or branch, and it did not comment on a pull request."
 }
@@ -2025,6 +1946,7 @@ cmd_prepare() {
   [[ "$issue" =~ ^[0-9]+$ ]] || die "Usage: pr prepare <issue-number>"
   require_repo_root || exit 1
   need_gum
+  refuse_legacy_recovery
   warn_if_linked_worktree
   if repo_has_unmerged; then
     die "The index has unmerged files. Resolve them before preparing a pull request."
@@ -2070,20 +1992,31 @@ reference_on_published_base() {
   "$GIT" merge-base --is-ancestor "$sha" "$BASE_REMOTE_SHA" 2>/dev/null
 }
 
-# Markdown lines for references that are on the published default branch.
-# UNPUBLISHED_REFS counts the rest. Subjects come from git, not from memory.
+# Markdown lines for references that belong to this module and are on the
+# published default branch. UNPUBLISHED_REFS counts the rest.
+# A reference with no module is included only when the issue has one module plan.
 collect_published_lines() {
   local issue="$1"
-  local file repo ref sha subject abbrev url line
+  local module="$2"
+  local file repo ref sha subject abbrev url line ref_mod plans
   PUBLISHED_LINES=""
   UNPUBLISHED_REFS=0
   file=$(state_file)
   [ -f "$file" ] || return 0
   repo=$(github_repo) || return 1
+  plans=$("$JQ" -r --arg issue "$issue" '[.issues[$issue].plans[]? | select(((.modules // []) | length) == 1)] | length' "$file")
   while IFS= read -r ref; do
     [ -n "$ref" ] || continue
     sha=$(printf '%s' "$ref" | "$JQ" -r '.sha // empty')
+    ref_mod=$(printf '%s' "$ref" | "$JQ" -r '.module // empty')
     [ -n "$sha" ] || continue
+    if [ -n "$ref_mod" ] && [ "$ref_mod" != "$module" ]; then
+      continue
+    fi
+    if [ -z "$ref_mod" ] && [ "${plans:-0}" -ne 1 ]; then
+      UNPUBLISHED_REFS=$((UNPUBLISHED_REFS + 1))
+      continue
+    fi
     if ! reference_on_published_base "$sha"; then
       UNPUBLISHED_REFS=$((UNPUBLISHED_REFS + 1))
       continue
@@ -2103,10 +2036,11 @@ collect_published_lines() {
 
 build_related_lines() {
   local issue="$1"
-  local existing="$2"
-  local out="$3"
+  local module="$2"
+  local existing="$3"
+  local out="$4"
   : >"$out"
-  collect_published_lines "$issue" || return 1
+  collect_published_lines "$issue" "$module" || return 1
   if [ -n "$PUBLISHED_LINES" ]; then
     printf '%s\n' "$PUBLISHED_LINES" >"$out"
   fi
@@ -2120,8 +2054,7 @@ build_related_lines() {
   while IFS= read -r line || [ -n "$line" ]; do
     [ -n "$line" ] || continue
     sha=$(printf '%s\n' "$line" | sed -n 's|.*/commit/\([0-9a-fA-F]\{40\}\).*|\1|p')
-    [ -n "$sha" ] || continue
-    if [ -s "$out" ] && grep -F -q "/commit/${sha})" "$out"; then
+    if [ -n "$sha" ] && [ -s "$out" ] && grep -F -q "/commit/${sha})" "$out"; then
       continue
     fi
     printf '%s\n' "$line" >>"$out"
@@ -2162,11 +2095,13 @@ rewrite_related_section() {
   rm -f -- "$sec"
 }
 
-# Update every open pull request whose head matches a plan for this issue.
-sync_issue_references() {
+# Update the open pull request for this module. Other pull requests for the
+# same issue are left alone. A failed edit does not remove local references.
+sync_module_references() {
   local issue="$1"
+  local module="$2"
   SYNC_UPDATED=0
-  local repo file plan num branch json state head body_file lines updated failed=0
+  local repo file plan num branch json state head body_file lines updated owner expected url
   repo=$(github_repo) || {
     ui_warn "No GitHub repository URL is available, so related commits stayed local."
     return 1
@@ -2177,120 +2112,139 @@ sync_issue_references() {
   fi
   file=$(state_file)
   [ -f "$file" ] || return 0
-  while IFS= read -r plan; do
-    [ -n "$plan" ] || continue
-    num=$(printf '%s' "$plan" | "$JQ" -r '.pr_number // empty')
-    branch=$(printf '%s' "$plan" | "$JQ" -r '.branch // empty')
-    [[ "$num" =~ ^[0-9]+$ ]] || continue
-    [ -n "$branch" ] || continue
-    if ! json=$("$GH" pr view "$num" --repo "$repo" --json state,body,headRefName 2>/dev/null); then
-      ui_warn "Could not read pull request #${num}. Local references were kept."
-      failed=1
-      continue
-    fi
-    state=$(printf '%s' "$json" | "$JQ" -r '.state')
-    head=$(printf '%s' "$json" | "$JQ" -r '.headRefName')
-    [ "$state" = OPEN ] || continue
-    if [ "$head" != "$branch" ]; then
-      ui_warn "Pull request #${num} is on ${head}, not ${branch}. It was not edited."
-      continue
-    fi
-    body_file=$(mktemp)
-    lines=$(mktemp)
-    updated=$(mktemp)
-    printf '%s\n' "$(printf '%s' "$json" | "$JQ" -r '.body // ""')" >"$body_file"
-    if ! build_related_lines "$issue" "$body_file" "$lines"; then
-      ui_warn "Could not build related commits for #${num}."
-      failed=1
-      rm -f -- "$body_file" "$lines" "$updated"
-      continue
-    fi
-    cp -- "$body_file" "$updated"
-    rewrite_related_section "$updated" "$lines"
-    if cmp -s "$body_file" "$updated"; then
-      rm -f -- "$body_file" "$lines" "$updated"
-      continue
-    fi
-    if ! "$GH" pr edit "$num" --repo "$repo" --body-file "$updated" >/dev/null; then
-      ui_error "Could not update the description of pull request #${num}. Local references were kept."
-      failed=1
-      rm -f -- "$body_file" "$lines" "$updated"
-      continue
-    fi
-    SYNC_UPDATED=$((SYNC_UPDATED + 1))
-    rm -f -- "$body_file" "$lines" "$updated"
-  done < <("$JQ" -c --arg issue "$issue" '.issues[$issue].plans[]?' "$file")
-  [ "$failed" -eq 0 ]
-}
-
-run_timeout() {
-  local secs="$1"
-  shift
-  "$@" &
-  local pid=$!
-  local i=0
-  while kill -0 "$pid" 2>/dev/null; do
-    if [ "$i" -ge "$secs" ]; then
-      kill "$pid" 2>/dev/null || true
-      wait "$pid" 2>/dev/null || true
-      return 124
-    fi
-    sleep 1
-    i=$((i + 1))
-  done
-  wait "$pid"
-}
-
-sensitive_path() {
-  case "$1" in
-    *.pem|*.key|*.p12|*.pfx|*.env|*.env.*|*id_rsa|*id_rsa.*|*id_dsa|*id_ecdsa|*id_ed25519) return 0 ;;
-    *credentials*|*secret*|*password*|*/.ssh/*|*/.netrc|*/.npmrc|*/.pypirc) return 0 ;;
-  esac
-  return 1
-}
-
-ai_diff_file() {
-  local base="$1"
-  local out="$2"
-  local list name size
-  local -a safe=()
-  list=$(mktemp)
-  : >"$out"
-  "$GIT" diff -z --name-only --find-renames "${base}...HEAD" >"$list" || true
-  while IFS= read -r -d '' name; do
-    [ -n "$name" ] || continue
-    if sensitive_path "$name"; then
-      ui_warn "Left ${name} out of the description prompt."
-      continue
-    fi
-    safe+=("$name")
-  done <"$list"
-  rm -f -- "$list"
-  [ "${#safe[@]}" -gt 0 ] || return 0
-  "$GIT" diff --find-renames "${base}...HEAD" -- "${safe[@]}" >"$out" || true
-  if grep -E -q 'PRIVATE KEY|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{20,}|github_pat_' "$out"; then
-    ui_warn "The diff looks like it contains a secret. It was left out of the description prompt."
-    : >"$out"
+  plan=$(get_plan "$issue" "$module" 2>/dev/null || true)
+  [ -n "$plan" ] || {
+    ui_info "No pull request is recorded for ${module}. Related commits stayed local."
+    return 0
+  }
+  num=$(printf '%s' "$plan" | "$JQ" -r '.pr_number // empty')
+  branch=$(printf '%s' "$plan" | "$JQ" -r '.branch // empty')
+  if ! [[ "$num" =~ ^[0-9]+$ ]] || [ -z "$branch" ]; then
+    ui_info "Module ${module} has no open pull request yet. Related commits stayed local."
     return 0
   fi
-  size=$(wc -c <"$out" | tr -d ' ')
-  if [ "$size" -gt 20000 ]; then
-    head -c 20000 "$out" >"${out}.cut"
-    mv -- "${out}.cut" "$out"
-    printf '\n\n[diff truncated]\n' >>"$out"
+  if ! json=$("$GH" pr view "$num" --repo "$repo" --json state,body,headRefName,headRepositoryOwner,url 2>/dev/null); then
+    ui_error "Could not read pull request #${num}. Local references for ${module} were kept."
+    return 1
   fi
+  state=$(printf '%s' "$json" | "$JQ" -r '.state')
+  head=$(printf '%s' "$json" | "$JQ" -r '.headRefName // empty')
+  owner=$(printf '%s' "$json" | "$JQ" -r '.headRepositoryOwner.login // empty')
+  url=$(printf '%s' "$json" | "$JQ" -r '.url // empty')
+  [ "$state" = OPEN ] || return 0
+  expected=${PUSH_FORK_OWNER:-${repo%%/*}}
+  if [ "$head" != "$branch" ] || [ -z "$owner" ] || [ "$owner" != "$expected" ] || ! printf '%s\n' "$url" | grep -F -q "github.com/${repo}/"; then
+    ui_error "Pull request #${num} is ${owner:-unknown}:${head:-unknown}, not ${expected}:${branch} in ${repo}. It was not edited. Local references were kept."
+    return 1
+  fi
+  body_file=$(mktemp)
+  lines=$(mktemp)
+  updated=$(mktemp)
+  printf '%s\n' "$(printf '%s' "$json" | "$JQ" -r '.body // ""')" >"$body_file"
+  if ! build_related_lines "$issue" "$module" "$body_file" "$lines"; then
+    ui_error "Could not build related commits for #${num}. Local references were kept."
+    rm -f -- "$body_file" "$lines" "$updated"
+    return 1
+  fi
+  cp -- "$body_file" "$updated"
+  rewrite_related_section "$updated" "$lines"
+  if cmp -s "$body_file" "$updated"; then
+    rm -f -- "$body_file" "$lines" "$updated"
+    return 0
+  fi
+  if ! "$GH" pr edit "$num" --repo "$repo" --body-file "$updated" >/dev/null; then
+    ui_error "Could not update the description of pull request #${num}. Local references were kept."
+    rm -f -- "$body_file" "$lines" "$updated"
+    return 1
+  fi
+  SYNC_UPDATED=1
+  rm -f -- "$body_file" "$lines" "$updated"
+  return 0
 }
 
+historical_subjects() {
+  local issue="$1"
+  local module="$2"
+  local file
+  file=$(state_file)
+  [ -f "$file" ] || return 0
+  "$JQ" -r --arg issue "$issue" --arg module "$module" '
+    .issues[$issue] as $iss
+    | ([$iss.plans[]? | select(((.modules // []) | length) == 1)] | length) as $n
+    | $iss.references[]?
+    | select((.module // "") == $module or (((.module // "") == "") and $n == 1))
+    | .subject // empty
+  ' "$file"
+}
+
+# Committed diff only. A long diff is a labeled sample, not a claim of full coverage.
+write_pr_change_context() {
+  local base="$1"
+  local out="$2"
+  local list name sample full omitted hidden=0
+  local -a safe=()
+  list=$(mktemp)
+  sample=$(mktemp)
+  : >"$out"
+  : >"$sample"
+  "$GIT" diff -z --name-only --find-renames "${base}...HEAD" >"$list" || true
+  {
+    printf 'Committed files:\n'
+    while IFS= read -r -d '' name; do
+      [ -n "$name" ] || continue
+      if sensitive_path "$name"; then
+        hidden=$((hidden + 1))
+        continue
+      fi
+      printf '%s\n' "$name"
+      safe+=("$name")
+    done <"$list"
+    if [ "$hidden" -gt 0 ]; then
+      printf '(%s sensitive path(s) omitted)\n' "$hidden"
+    fi
+  } >"$out"
+  rm -f -- "$list"
+  if [ "${#safe[@]}" -gt 0 ]; then
+    {
+      printf '\nDiff stat:\n'
+      "$GIT" diff --stat --find-renames "${base}...HEAD" -- "${safe[@]}" || true
+      printf '\n'
+    } >>"$out"
+    "$GIT" diff --find-renames "${base}...HEAD" -- "${safe[@]}" >"$sample" || true
+  fi
+  if grep -E -q 'PRIVATE KEY|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{20,}|github_pat_' "$sample"; then
+    printf '\nThe diff was omitted because it contains a secret.\n' >>"$out"
+    rm -f -- "$sample"
+    return 0
+  fi
+  full=$(wc -c <"$sample" | tr -d ' ')
+  if [ "${full:-0}" -gt 20000 ]; then
+    head -c 20000 "$sample" >>"$out"
+    omitted=$((full - 20000))
+    printf '\n\nThe text above is the first 20000 bytes of a %s byte diff. %s bytes were omitted. This is not the complete change.\n' "$full" "$omitted" >>"$out"
+  else
+    cat "$sample" >>"$out"
+    printf '\nThe diff above is the full non-sensitive change against the base.\n' >>"$out"
+  fi
+  rm -f -- "$sample"
+}
+
+# Title and body for the prompt. Parent text is included when GitHub returns it.
+# The caller also passes a sub-issue number when one exists. Output is bounded.
 issue_context_text() {
   local number="$1"
   local repo json
   repo=$(github_repo) || return 1
-  json=$("$GH" issue view "$number" --repo "$repo" --json title,body 2>/dev/null) || return 1
-  printf 'Issue #%s: %s\n' "$number" "$(printf '%s' "$json" | "$JQ" -r '.title')"
-  printf '%s' "$json" | "$JQ" -r '.body // ""' | head -c 4000
+  json=$("$GH" issue view "$number" --repo "$repo" --json title,body,parent 2>/dev/null) || return 1
+  {
+    printf 'Issue #%s: %s\n' "$number" "$(printf '%s' "$json" | "$JQ" -r '.title // ""')"
+    printf '%s\n' "$json" | "$JQ" -r '.body // ""'
+    printf '%s\n' "$json" | "$JQ" -r 'if .parent == null then empty else "Parent #" + (.parent.number | tostring) + ": " + (.parent.title // "") + "\n" + (.parent.body // "") end'
+  } | head -c 4000
   printf '\n'
 }
 
+# Keep Summary and Changes. Drop other headings, issue keywords, and test claims.
 parse_ai_prose() {
   local src="$1"
   local cleaned
@@ -2304,7 +2258,7 @@ parse_ai_prose() {
     { print }
   ' "$src" \
     | sed -E 's/(Closes|Fixes|Resolves|Refs)[[:space:]]+#[0-9]+//g' \
-    | grep -Ev -i 'tests? passed|all tests|go test|coverage report|codecov' \
+    | grep -Eiv 'tests? passed|all tests|go test|coverage report|codecov' \
     >"$cleaned" || true
   AI_SUMMARY=$(awk '
     /^# Summary[[:space:]]*$/ { grab = 1; next }
@@ -2342,23 +2296,16 @@ generate_pr_prose() {
   local primary="$3"
   local sub="$4"
   local depends="$5"
+  local diff prompt out context commits hist
   AI_SUMMARY=""
   AI_CHANGES=""
   AI_ERROR=""
-  if [ -z "${CURSOR_AGENT:-}" ] || [ ! -x "$CURSOR_AGENT" ]; then
-    AI_ERROR="Cursor Agent is not available. The description was not invented."
-    return 1
-  fi
-  local diff commits files prompt out err context
   diff=$(mktemp)
   prompt=$(mktemp)
   out=$(mktemp)
-  err=$(mktemp)
-  ai_diff_file "$base" "$diff"
-  commits=$("$GIT" log --reverse --format='%h %s' "${base}..HEAD")
-  files=$("$GIT" diff --name-only --find-renames "${base}...HEAD" | while IFS= read -r name; do
-    sensitive_path "$name" || printf '%s\n' "$name"
-  done)
+  write_pr_change_context "$base" "$diff"
+  commits=$("$GIT" log --reverse --format='%s' "${base}..HEAD")
+  hist=$(historical_subjects "$issue" "$primary")
   context=""
   if [ "${RIVAAS_OFFLINE:-}" != 1 ]; then
     context=$(issue_context_text "$issue" 2>/dev/null || true)
@@ -2386,35 +2333,26 @@ Rules:
 - Do not claim that tests passed.
 - Do not check boxes.
 - If a fact is not in the context below, leave it out.
+- If the diff is described as a sample, do not describe the omitted part.
 
 Module: ${primary}
 Verified dependencies (do not restate versions): ${depends}
+
+Historical commit subjects:
+${hist:-none}
+
+Commit subjects:
+${commits}
 EOF
-    printf '\n%s\n\nCommits:\n%s\n\nFiles:\n%s\n\nDiff:\n' "$context" "$commits" "$files"
+    printf '\n%s\n\n' "$context"
     cat "$diff"
   } >"$prompt"
-  run_timeout 90 "$CURSOR_AGENT" --model auto -p --output-format text "$(cat "$prompt")" >"$out" 2>"$err"
-  local code=$?
-  if [ "$code" -ne 0 ]; then
-    if [ "$code" -eq 124 ]; then
-      AI_ERROR="Cursor Agent timed out after 90 seconds. Workspace trust was not changed."
-    else
-      AI_ERROR=$(tail -c 1500 "$err" 2>/dev/null || true)
-      [ -n "$AI_ERROR" ] || AI_ERROR="Cursor Agent failed with status ${code}."
-      if printf '%s\n' "$AI_ERROR" | grep -qi 'trust'; then
-        AI_ERROR="${AI_ERROR}"$'\n'"Workspace trust was not changed. Trust this repository yourself, or write the summary in the editor."
-      fi
-    fi
-    rm -f -- "$diff" "$prompt" "$out" "$err"
-    return 1
-  fi
-  if [ ! -s "$out" ]; then
-    AI_ERROR="Cursor Agent returned no text. $(tail -c 500 "$err" 2>/dev/null || true)"
-    rm -f -- "$diff" "$prompt" "$out" "$err"
+  if ! cursor_agent_text "$prompt" 90 >"$out"; then
+    rm -f -- "$diff" "$prompt" "$out"
     return 1
   fi
   parse_ai_prose "$out"
-  rm -f -- "$diff" "$prompt" "$out" "$err"
+  rm -f -- "$diff" "$prompt" "$out"
   AI_SUMMARY=$(printf '%s\n' "$AI_SUMMARY" | trim_text)
   AI_CHANGES=$(printf '%s\n' "$AI_CHANGES" | trim_text)
   prose_is_usable "$AI_SUMMARY"
@@ -2653,11 +2591,10 @@ cmd_create() {
   existing_url=$(printf '%s' "$existing_json" | "$JQ" -r '[.[] | select(.state == "OPEN")][0].url // empty')
   existing_num=$(printf '%s' "$existing_json" | "$JQ" -r '[.[] | select(.state == "OPEN")][0].number // empty')
   if [ -n "$existing_url" ]; then
-    local issue_now plan_now
+    local issue_now plan_now plan_id=""
     issue_now=$(issue_for_branch "$branch" 2>/dev/null || true)
     plan_now=$(current_plan_for_branch "$branch" 2>/dev/null || true)
     if [ -n "$plan_now" ] && [ -n "$issue_now" ]; then
-      local plan_id
       plan_id=$(printf '%s' "$plan_now" | "$JQ" -r '.id')
       patch_plan "$issue_now" "$plan_id" \
         '.pr_url = $url | .pr_number = (if .pr_number == null or .pr_number == "" or (.pr_number | tostring) == ($num | tostring) then $num else error("refusing to replace " + (.pr_number | tostring) + " with " + ($num | tostring)) end)' \
@@ -2665,15 +2602,15 @@ cmd_create() {
       ui_info "Recorded pull request #${existing_num} on the local plan."
     fi
     ui_ok "Pull request already exists: ${existing_url}"
-    if [ -n "$issue_now" ]; then
-      if sync_issue_references "$issue_now"; then
+    if [ -n "$issue_now" ] && [ -n "$plan_id" ]; then
+      if sync_module_references "$issue_now" "$plan_id"; then
         if [ "${SYNC_UPDATED:-0}" -gt 0 ]; then
-          ui_info "Updated related commits on the open pull request."
+          ui_info "Updated related commits on the ${plan_id} pull request."
         else
-          ui_info "Related commits were already current."
+          ui_info "Related commits on the ${plan_id} pull request were already current."
         fi
       else
-        ui_warn "Could not update related commits. They remain in local state."
+        ui_warn "Could not update related commits for ${plan_id}. They remain in local state."
       fi
     else
       ui_info "No local plan is linked to this branch, so the description was not edited."
@@ -2786,10 +2723,10 @@ cmd_create() {
     fi
   fi
   local related=""
-  if collect_published_lines "$issue"; then
+  if collect_published_lines "$issue" "$primary"; then
     related=$PUBLISHED_LINES
     if [ "${UNPUBLISHED_REFS:-0}" -gt 0 ]; then
-      ui_info "${UNPUBLISHED_REFS} historical reference(s) are not on the published default branch. They were left out of the description."
+      ui_info "${UNPUBLISHED_REFS} reference(s) were left out of the description. They remain in local state."
     fi
   else
     ui_warn "Related commits were left out of the draft. They remain in local state."
@@ -2884,6 +2821,11 @@ issue_title_from_state() {
 cmd_status() {
   local issue="${1:-}"
   require_repo_root || exit 1
+  local marker
+  marker=$(recovery_marker)
+  if [ -f "$marker" ]; then
+    ui_warn "A recovery file is still at ${marker}. It was not deleted. Prepare will stop until you restore any stash it names and remove the file yourself."
+  fi
   local file
   file=$(state_file)
   if [ ! -f "$file" ]; then
@@ -3038,7 +2980,7 @@ cmd_status() {
     echo ""
     ui_info "Historical references"
     local ref_count=0
-    local ref sha abbrev subject ref_status
+    local ref sha abbrev subject ref_status ref_mod
     while IFS= read -r ref; do
       [ -n "$ref" ] || continue
       ref_count=$((ref_count + 1))
@@ -3049,7 +2991,8 @@ cmd_status() {
       case "$ref_status" in
         local-only) ref_status="local only" ;;
       esac
-      printf '  %s  %s  %s  [%s]\n' "$abbrev" "$sha" "$subject" "$ref_status"
+      ref_mod=$(printf '%s' "$ref" | "$JQ" -r '.module // "unassigned"')
+      printf '  %s  %s  %s  [%s]  %s\n' "$abbrev" "$sha" "$subject" "$ref_status" "$ref_mod"
     done < <("$JQ" -c --arg issue "$key" '.issues[$issue].references[]?' "$file")
     if [ "$ref_count" -eq 0 ]; then
       ui_info "  None."

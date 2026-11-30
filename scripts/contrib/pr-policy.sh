@@ -86,7 +86,7 @@ known_scope() {
   if is_auxiliary_dir "$scope"; then
     return 1
   fi
-  [ -f "$scope/go.mod" ]
+  "$GIT" cat-file -e "HEAD:${scope}/go.mod" 2>/dev/null
 }
 
 strip_html_comments() {
@@ -359,8 +359,8 @@ if [ -n "$depends" ] && [ "$depends_norm" != none ]; then
       note_dep "Published tag ${token} is not on ${pub_remote}, or it does not contain the merge commit of #${num}."
       continue
     fi
-    if [ -n "$primary" ]; then
-      required_version "$primary" "$scope"
+    if [ -n "$primary" ] && [ "$primary" != contrib ]; then
+      required_version "$primary" "$scope" HEAD "$merge"
       req_code=$?
       case "$req_code" in
         0)
@@ -368,7 +368,8 @@ if [ -n "$depends" ] && [ "$depends_norm" != none ]; then
             note_dep "${primary}/go.mod requires ${scope} ${REQ_VERSION}, not ${ver}."
           fi
           ;;
-        1) note_dep "${primary}/go.mod does not require ${scope}." ;;
+        1) note_dep "${primary}/go.mod does not require ${scope} in the committed revision." ;;
+        2) note_dep "Could not read the committed go.mod for ${primary} or ${scope}. An uncommitted edit was not used." ;;
         3) note_dep "${primary}/go.mod requires ${REQ_VERSION}, which cannot be checked as a release tag." ;;
         *) note_dep "Could not read the required version of ${scope} from ${primary}/go.mod." ;;
       esac

@@ -100,7 +100,7 @@ Next, in this same directory:
 nix run .#commit
 ```
 
-`nix run .#commit` is the commit tool. It stages the selected module and commits with `git commit --only`, so staged files from another module stay staged and stay out of this commit. Read the message before you accept it. A generated message is a draft.
+`nix run .#commit` is the commit tool. On a branch that prepare created, it commits that module and does not offer any other module. On any other branch it still lets you choose. It commits with `git commit --only`, so staged files from another module stay staged and stay out of this commit. Read the message before you accept it. A generated message is a draft. If the diff is long, the draft is based on a partial sample and the tool says so.
 
 Then:
 
@@ -116,7 +116,7 @@ When the issue needs more than one module, prepare creates one GitHub sub-issue 
 
 Prepare lists existing plans as well as modules with uncommitted changes, so a blocked module can be resumed after its dependency is released. An issue that later needs a second module can attach a sub-issue to the plan that already has a branch. The branch is not renamed, and an open pull request is not edited. Check that the existing pull request does not use `Fixes` or `Closes` on the parent.
 
-A dependency line names one pull request and its scope: `#8 binding/v0.4.0`, `#9 router/v0.5.1`, or `#10 contrib`. Separate several with commas. A line without a pull request number, or a tag that is not a module release, fails the policy check. `contrib` is only valid when that pull request changes repository-wide files. It does not skip a module release. A closed pull request that was not merged does not count. The merge has to be on the remote default branch, and the tag has to be on that remote now. The consumer `go.mod` must require that same version. The policy check reads the requirement with `go mod edit -json` and checks that the published tag contains the merge. It does not close the parent issue. A maintainer still decides that the whole feature is done.
+A dependency line names one pull request and its scope: `#8 binding/v0.4.0`, `#9 router/v0.5.1`, or `#10 contrib`. Separate several with commas. A line without a pull request number, or a tag that is not a module release, fails the policy check. `contrib` is only valid when that pull request changes repository-wide files. It does not skip a module release. A closed pull request that was not merged does not count. The merge has to be on the remote default branch, and the tag has to be on that remote now. The consumer `go.mod` must require that same version. The policy check reads that requirement from the committed `go.mod` with `go mod edit -json`. An edit that is not committed does not count. It checks that the published tag contains the merge. It does not close the parent issue. A maintainer still decides that the whole feature is done.
 
 An issue that starts with one module and later needs another keeps the existing branch. Prepare explains that, and it does not rename the branch or edit an open pull request. Check that the existing pull request does not use `Fixes` or `Closes` on the parent.
 
@@ -136,7 +136,7 @@ To record commits that are already on the default branch, choose `Reference comm
 
 The stored value is the full SHA. The abbreviated SHA is only the label. A later run can add more commits. References are not dependencies. A dependency line still names a pull request and a published module tag. A related commit is older history on the default branch.
 
-Published commits are written into the module pull request description under `Related commits`. The link uses the full SHA. The label is the short SHA, followed by the commit subject from git. Create includes them in the first description. If you select more after the pull request exists, prepare updates that description. It does not add a comment. The same commit is not listed twice. Commits that are not on the published default branch stay in local state only. If GitHub cannot be updated, the local list is kept.
+Published commits are written into that module's pull request description under `Related commits`. A commit you select is attached to one module. When the issue has one module, that module is used. When it has several, prepare asks which one, or uses the module branch you have checked out. The link uses the full SHA. The label is the short SHA, followed by the commit subject from git. Create includes the commits for that module in the first description. If you select more after the pull request exists, prepare updates that description and leaves the other text in place, including notes you added in the same section. It does not add a comment, and it does not edit a pull request for a different module. The same commit is not listed twice. Commits that are not on the published default branch stay in local state only. If GitHub cannot be updated, the local list is kept.
 
 A row marked `[local only]` is on your local default branch and not on the fetched remote. A row marked `[unverified]` could not be checked against the remote. The helper asks before saving those. It does not describe them as published on GitHub.
 
@@ -473,7 +473,7 @@ Open the failing job. Formatting and tidy failures usually mean you should run `
 Update your branch from the default branch, fix the conflicts in the module you own, and push. Do not merge unrelated modules into the branch to make the conflict go away.
 
 **`prepare` stopped halfway.**
-Plans are stored under the Git common directory in `rivaas/pr-state.json`, not on the GitHub issue. Run `nix run .#pr -- status 123`. If a switch was interrupted, the message names the stash that holds your staged and unstaged files. Apply that stash with `git stash apply --index`. The helper does not delete branches or other checkouts.
+Plans are stored under the Git common directory in `rivaas/pr-state.json`, not on the GitHub issue. Run `nix run .#pr -- status 123`. Prepare checks out the module branch with Git's normal switch. If your files would be overwritten, Git's own error is printed and nothing is stashed or deleted. Move those files aside and run prepare again. A new module branch is created from the published default branch. If an older recovery file is still present, prepare stops and tells you how to restore the stash yourself. It does not delete that file, and it does not delete branches or other checkouts.
 
 **`prepare` says it failed to fetch.**
 The message includes the remote name and Git's own error. Uncommitted files do not cause that failure. The Nix warning about a dirty Git tree is separate. Check `git remote -v` and `git status -sb`. The branch's upstream remote is the one that is fetched, which is not always `origin`. Run `git fetch <that-remote>` yourself. Until that succeeds, new pull request branches are not created. Referencing local commits still asks for confirmation and records them as unverified or local-only. Your commits and uncommitted files are left where they are.

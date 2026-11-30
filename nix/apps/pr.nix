@@ -18,7 +18,11 @@ in
       export FIND=${pkgs.findutils}/bin/find
       export GO=${pkgs.go}/bin/go
       export TSORT=${pkgs.coreutils}/bin/tsort
-      if [ -x ${pkgs.cursor-cli}/bin/cursor-agent ]; then
+      export TIMEOUT=${pkgs.coreutils}/bin/timeout
+      export AI_TIMEOUT_SEC=90
+      if [ -n "''${CURSOR_AGENT:-}" ]; then
+        export CURSOR_AGENT
+      elif [ -x ${pkgs.cursor-cli}/bin/cursor-agent ]; then
         export CURSOR_AGENT=${pkgs.cursor-cli}/bin/cursor-agent
       fi
       exec ${pkgs.bash}/bin/bash ${contrib}/pr.sh "$@"

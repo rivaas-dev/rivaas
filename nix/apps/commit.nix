@@ -98,109 +98,53 @@ in
       git="${pkgs.git}/bin/git"
       export GIT="$git"
       export GUM="$gum"
+      export JQ=${pkgs.jq}/bin/jq
       export FIND="${pkgs.findutils}/bin/find"
+      export TIMEOUT=${pkgs.coreutils}/bin/timeout
+      export CURSOR_AGENT="''${CURSOR_AGENT:-${pkgs.cursor-cli}/bin/cursor-agent}"
+      export AI_TIMEOUT_SEC=${toString cfg.aiTimeoutSec}
       # shellcheck source=../../scripts/contrib/lib.sh
       source ${contrib}/lib.sh
+      # shellcheck source=../../scripts/contrib/ai.sh
+      source ${contrib}/ai.sh
       require_repo_root || exit 1
       ${lib.moduleHelpers.shortenPrefixScript}
 
-      # Ensure workspace is trusted (one-time operation)
-      ensure_workspace_trust() {
-        # Create minimal workspace config to avoid trust prompt
-        mkdir -p .cursor
-        if [ ! -f .cursor/cli.json ]; then
-          echo '{}' > .cursor/cli.json
-        fi
-        
-        # Test if cursor-agent works (15s timeout - first request can be slow due to API latency)
-        local test_output
-        if test_output=$(timeout 15 ${pkgs.cursor-cli}/bin/cursor-agent --model auto -p --output-format text "test" 2>&1); then
-          # Check if we got actual output (not just exit 0)
-          if [ -n "$test_output" ]; then
-            return 0
-          else
-            # Exit 0 but no output - likely API/model access issue
-            return 2
-          fi
-        else
-          return 1
-        fi
-      }
-
-      # Generate AI commit message with timeout and error handling
-      generate_ai_message() {
-        local prompt="$1"
-        local output
-        if output=$(timeout ${toString cfg.aiTimeoutSec} ${pkgs.cursor-cli}/bin/cursor-agent --model auto -p --output-format text "$prompt" 2>&1); then
-          echo "$output"
-          return 0
-        else
-          return 1
-        fi
-      }
-
-      # Check for cursor-agent CLI
-      if ! command -v ${pkgs.cursor-cli}/bin/cursor-agent &> /dev/null; then
-        $gum style --foreground ${lib.colors.error} "✗ cursor-agent CLI not found in PATH"
-        exit 1
-      fi
-
-      # Check if logged in
-      login_status=$(${pkgs.cursor-cli}/bin/cursor-agent status 2>&1)
-      if echo "$login_status" | grep -q "Not logged in"; then
-        $gum style --foreground ${lib.colors.error} "✗ cursor-agent not logged in"
-        $gum style --faint "  Run: cursor-agent login"
-
-        if $gum confirm "Login now?"; then
-          NO_OPEN_BROWSER=1 ${pkgs.cursor-cli}/bin/cursor-agent login
-
-          login_status=$(${pkgs.cursor-cli}/bin/cursor-agent status 2>&1)
-          if echo "$login_status" | grep -q "Not logged in"; then
-            $gum style --foreground ${lib.colors.error} "✗ Login failed"
-            exit 1
-          fi
-          $gum style --foreground ${lib.colors.success} "✓ Logged in successfully"
-          echo ""
-        else
-          exit 1
-        fi
-      fi
-
-      # Ensure workspace is trusted (auto-accept trust prompt if needed)
-      $gum style --foreground ${lib.colors.info} "Checking workspace trust..."
-      trust_result=0
-      ensure_workspace_trust || trust_result=$?
-      
-      if [ $trust_result -eq 2 ]; then
-        $gum style --foreground ${lib.colors.error} "✗ Cursor Agent API not responding"
-        $gum style --faint "  The cursor-agent CLI connects but returns no output."
-        $gum style --faint ""
-        $gum style --faint "  Possible causes:"
-        $gum style --faint "    • Account lacks CLI/API entitlements (may need subscription)"
-        $gum style --faint "    • Ghost mode enabled in ~/.cursor/cli-config.json"
-        $gum style --faint "    • API service issue or rate limiting"
-        $gum style --faint ""
-        $gum style --faint "  To diagnose:"
-        $gum style --faint "    1. Check: cursor-agent status"
-        $gum style --faint "    2. Try: cursor-agent --model auto -p --output-format text 'hello'"
-        $gum style --faint "    3. Review ~/.cursor/cli-config.json (ghostMode, privacyMode)"
-        $gum style --faint ""
-        $gum style --faint "  Falling back to manual commit messages..."
-        echo ""
-      elif [ $trust_result -ne 0 ]; then
-        $gum style --foreground ${lib.colors.error} "✗ Cursor Agent connection failed"
-        $gum style --faint "  Could not connect to Cursor Agent API (timeout or trust issue)"
-        $gum style --faint "  Try: cursor-agent --model auto -p --output-format text 'test'"
-        $gum style --faint "  If slow, the API may need a moment to warm up"
+      ai_ready=0
+      if cursor_agent_ensure_login; then
+        ai_ready=1
+      else
+        $gum style --foreground ${lib.colors.accent4} "''${AI_ERROR:-Cursor Agent is not available.}"
+        $gum style --faint "  Workspace trust was not changed. Commit messages can be entered by hand."
         echo ""
       fi
-      
-      # If trust check failed, we'll continue but AI generation will fail
-      # The script will fall back to default messages
 
       $gum style --foreground ${lib.colors.header} --bold --border rounded --padding "0 1" "Interactive Module Commit"
       echo ""
 
+      plan_rc=0
+      plan_mod=$(prepared_branch_module) || plan_rc=$?
+      if [ "$plan_rc" -eq 2 ]; then
+        exit 1
+      fi
+
+      if [ "$plan_rc" -eq 0 ]; then
+        branch=$($git rev-parse --abbrev-ref HEAD)
+        $gum style --foreground ${lib.colors.header} --bold "Module: $plan_mod"
+        $gum style --foreground ${lib.colors.info} "Branch: $branch"
+        read -r staged unstaged untracked <<< "$(count_changes "$plan_mod")"
+        total=$((staged + unstaged + untracked))
+        if [ "$total" -eq 0 ]; then
+          $gum style --foreground ${lib.colors.info} "Nothing to commit in $plan_mod on $branch."
+          exit 0
+        fi
+        if ! selection_is_safe "$plan_mod"; then
+          $gum style --foreground ${lib.colors.error} "Refusing to commit $plan_mod"
+          $gum style --faint "  A rename crosses module boundaries. Commit both paths in one commit, or keep the move inside one module."
+          exit 1
+        fi
+        selected="$plan_mod"
+      else
       modules=$(find_modules)
 
       if [ -z "$modules" ]; then
@@ -244,14 +188,23 @@ in
       echo "$table_data" | $gum table --print --border.foreground ${lib.colors.accent1}
       echo ""
 
+      if [ "''${RIVAAS_NONINTERACTIVE:-}" = 1 ]; then
+        selected=$(printf '%s\n' "''${RIVAAS_MODULES:-}" | tr ' ' '\n' | sed '/^$/d')
+        if [ -z "$selected" ]; then
+          $gum style --foreground ${lib.colors.error} "Set RIVAAS_MODULES to the modules to commit."
+          exit 1
+        fi
+      else
       # Multi-select modules to commit (pipe newline-separated list to gum choose)
       $gum style --faint "Use Space to select, Enter to confirm"
       
       selected=$(echo "$modules_with_changes" | $gum choose --no-limit --header "Select modules to commit:")
+      fi
       
       if [ -z "$selected" ]; then
         $gum style --foreground ${lib.colors.info} "No modules selected"
         exit 0
+      fi
       fi
 
       # Count selected modules for progress indicator
@@ -294,13 +247,19 @@ in
         diff_content=$(module_diff_text "$mod" "$diff_limit" || true)
         diff_full_size=''${RIVAAS_DIFF_FULL_SIZE:-0}
         if [ "''${RIVAAS_DIFF_TRUNCATED:-0}" -eq 1 ]; then
-          $gum style --foreground ${lib.colors.accent4} "  (diff truncated: $(($diff_full_size / 1024))KB → $((diff_limit / 1024))KB for AI context)"
-          diff_content="$diff_content"$'\n\n'"[... truncated, full diff is $(($diff_full_size / 1024))KB ...]"
+          $gum style --foreground ${lib.colors.accent4} "  The diff below is a partial sample ($((diff_limit / 1024))KB of $(($diff_full_size / 1024))KB). It is not the complete change."
+          diff_content="$diff_content"$'\n\n'"The text above is the first ''${diff_limit} bytes of a ''${diff_full_size} byte diff. The rest was omitted. This is not the complete change."
         fi
 
         file_count=''${#change_paths[@]}
 
-        $gum style --foreground ${lib.colors.info} "Generating commit message with AI..."
+        if [ "''${RIVAAS_NONINTERACTIVE:-}" = 1 ]; then
+          commit_prefix=$(shorten_prefix "$mod")
+          message="''${RIVAAS_MESSAGE:-$commit_prefix: update}"
+        else
+        if [ "$ai_ready" -eq 1 ]; then
+          $gum style --foreground ${lib.colors.info} "Generating commit message with AI..."
+        fi
 
         if [ "$file_count" -gt ${toString cfg.complexChangeThreshold} ]; then
           # Complex change: generate title + body
@@ -324,11 +283,15 @@ ${aiPromptRules}
 Diff:
 $diff_content"
 
-          if raw_output=$(generate_ai_message "$prompt"); then
+          prompt_file=$(mktemp)
+          printf '%s\n' "$prompt" > "$prompt_file"
+          if [ "$ai_ready" -eq 1 ] && raw_output=$(cursor_agent_text "$prompt_file"); then
+            rm -f "$prompt_file"
             raw_output=$(echo "$raw_output" | strip_markdown)
             ai_title=$(echo "$raw_output" | sed '/^[[:space:]]*$/d' | head -1)
             ai_body=$(echo "$raw_output" | sed '1,/^[[:space:]]*$/d' | sed '/^[[:space:]]*$/d')
           else
+            rm -f "$prompt_file"
             ai_title=""
             ai_body=""
           fi
@@ -337,6 +300,7 @@ $diff_content"
             ai_title="update $mod"
             ai_body=""
             $gum style --foreground ${lib.colors.accent4} "  (AI generation failed or timed out, using default)"
+            [ -n "''${AI_ERROR:-}" ] && printf '%s\n' "$AI_ERROR" >&2
           fi
 
           ai_title=$(clean_ai_output "$ai_title")
@@ -361,15 +325,20 @@ ${aiPromptRules}
 Diff:
 $diff_content"
 
-          if raw_output=$(generate_ai_message "$prompt"); then
+          prompt_file=$(mktemp)
+          printf '%s\n' "$prompt" > "$prompt_file"
+          if [ "$ai_ready" -eq 1 ] && raw_output=$(cursor_agent_text "$prompt_file"); then
+            rm -f "$prompt_file"
             ai_message=$(echo "$raw_output" | strip_markdown | sed '/^[[:space:]]*$/d' | head -1)
           else
+            rm -f "$prompt_file"
             ai_message=""
           fi
 
           if [ -z "$ai_message" ]; then
             ai_message="update $mod"
             $gum style --foreground ${lib.colors.accent4} "  (AI generation failed or timed out, using default)"
+            [ -n "''${AI_ERROR:-}" ] && printf '%s\n' "$AI_ERROR" >&2
           fi
 
           ai_message=$(clean_ai_output "$ai_message")
@@ -378,6 +347,7 @@ $diff_content"
 
           $gum style --foreground ${lib.colors.info} "Edit commit message:"
           message=$($gum input --width ${toString cfg.inputWidth} --value "$ai_message_with_prefix" </dev/tty)
+        fi
         fi
 
         if [ -z "$message" ]; then
@@ -402,7 +372,15 @@ $diff_content"
         fi
         echo ""
 
-        if $gum confirm "Commit?" </dev/tty; then
+        commit_now=0
+        if [ "''${RIVAAS_NONINTERACTIVE:-}" = 1 ]; then
+          if [ "''${RIVAAS_CONFIRM:-}" = 1 ]; then
+            commit_now=1
+          fi
+        elif $gum confirm "Commit?" </dev/tty; then
+          commit_now=1
+        fi
+        if [ "$commit_now" -eq 1 ]; then
           # commit_paths uses git commit --only, so staged files from other
           # modules stay staged and are not part of this commit.
           commit_msg_file=$(mktemp)
