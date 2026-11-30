@@ -88,16 +88,15 @@ The command reads the issue, looks at your branch and working tree, and lists mo
 
 It then asks which of those changes need new code that is not released yet. Answer from the work you actually did. A `require` line in `go.mod` is only a hint. You also write a short description for each module. That description is used for the sub-issue, the branch name, and the pull request title.
 
-For each module that can move now, prepare copies that module's files into a new Git worktree and a new branch. Your original checkout stays as it is, including the copied edits and any staged files from other modules. After the new branch has its commit, remove those copied paths from the original checkout yourself. The helper does not reset your tree. Nothing is committed, pushed, or tagged.
+For each module that can move now, prepare checks out that module's branch in this same directory. It does not create another checkout. Edits in other modules stay in the working tree, including staged parts of those files. Nothing is committed, pushed, or tagged.
 
-Example: the tree has edits in `binding`, `router`, `app`, and `logging`, and you select `router`. The router worktree receives the router files. The other edits stay in the original tree.
+Example: the tree has edits in `binding`, `router`, `app`, and `logging`, and you select `router`. You land on the router branch. The other edits stay uncommitted. The next commit should be the router module only.
 
-If `app` needs the new router behavior, `app` is recorded and left where it is until that router change is merged and tagged.
+If `app` needs the new router behavior, `app` is recorded and left uncommitted until that router change is merged and tagged. Run prepare again for `app` after that. Prepare checks out one ready module at a time.
 
-Next, in the worktree the command printed:
+Next, in this same directory:
 
 ```bash
-cd /path/to/the/worktree
 nix run .#commit
 ```
 
@@ -109,7 +108,7 @@ Then:
 nix run .#pr -- create
 ```
 
-Create compares the branch with the default branch, refuses to open a second pull request for the same branch, and fills in the pull request template. You can edit the title and the body. The title looks like `router: add configurable timeout`. It uses the same prefix as the commit: the module path, or `contrib` for repository-wide files.
+Create compares the branch with the default branch, refuses to open a second pull request for the same branch, and fills in the pull request template. It drafts the summary from the branch diff when Cursor Agent is available. You can edit the title and the body before the pull request is opened. If Agent cannot draft the summary, create asks you to write it and does not open an empty description. The title looks like `router: add configurable timeout`. It uses the same prefix as the commit: the module path, or `contrib` for repository-wide files.
 
 A single-module issue does not get a sub-issue. The branch is named `router/123-add-configurable-timeout`. The pull request says `Refs #123` unless you confirm that this pull request finishes the whole issue, in which case it may say `Closes #123`. Create asks GitHub whether the issue already has sub-issues. If it does, or if that lookup fails, the pull request cannot close the parent. If the edited body would still close it, create stops and leaves the pull request unopened.
 
@@ -131,11 +130,13 @@ nix run .#pr -- status 123
 
 Status reads Git and GitHub. It lists prepared branches and, separately, commits already on the default branch that you have referenced. It does not close the parent issue. Close the parent yourself when every planned pull request has merged and any required module tag exists.
 
-You can run `prepare` again for the same issue. A later run adds work. It does not remove a worktree you already prepared, and it does not drop commit references you already saved. Selecting the same commit again does not create a second entry.
+You can run `prepare` again for the same issue. A later run adds work and checks out the next ready module. It does not drop commit references you already saved. Selecting the same commit again does not create a second entry.
 
 To record commits that are already on the default branch, choose `Reference commit(s) on main` (the name follows the repository's default branch). The list shows the 20 newest commits, newest first. Each row has the abbreviated SHA and the subject. Type to filter the list. Space selects, Enter confirms. You can select more than one.
 
-The stored value is the full SHA. The abbreviated SHA is only the label. A later run can add more commits. References are local bookkeeping: the command does not create a commit, branch, or pull request, and it does not edit the GitHub issue.
+The stored value is the full SHA. The abbreviated SHA is only the label. A later run can add more commits. References are not dependencies. A dependency line still names a pull request and a published module tag. A related commit is older history on the default branch.
+
+Published commits are written into the module pull request description under `Related commits`. The link uses the full SHA. The label is the short SHA, followed by the commit subject from git. Create includes them in the first description. If you select more after the pull request exists, prepare updates that description. It does not add a comment. The same commit is not listed twice. Commits that are not on the published default branch stay in local state only. If GitHub cannot be updated, the local list is kept.
 
 A row marked `[local only]` is on your local default branch and not on the fetched remote. A row marked `[unverified]` could not be checked against the remote. The helper asks before saving those. It does not describe them as published on GitHub.
 
@@ -445,16 +446,16 @@ Then update modules that should require the new version, in a separate commit an
 ## Troubleshooting
 
 **The working tree has changes in several modules.**
-That is normal. Select one module. With Nix, `prepare` copies it into a worktree and leaves the rest in place. By hand, stage and commit only that module's paths.
+That is normal. Prepare checks out one module branch in this directory and leaves the other edits in place. By hand, stage and commit only that module's paths.
 
 **Something is already staged.**
 `nix run .#commit` commits the selected module with `git commit --only`. Other staged files remain staged. By hand, run `git commit --only -- <module>` after you have checked `git status`.
 
 **The branch already exists.**
-`prepare` reuses a branch that already has commits and does not copy files onto it. Pick another name, or adopt that branch if it is the work you want.
+`prepare` checks out a branch that already has commits. It does not replace those commits. Pick another name, or adopt that branch if it is the work you want.
 
 **The pull request already exists.**
-`create` prints the existing URL and stops. Update the open pull request by pushing new commits.
+`create` prints the existing URL and does not open a second one. It updates the related commits section when new published commits were recorded. Push new commits yourself when the branch has moved.
 
 **`gh` says you are not logged in.**
 Run `gh auth login` and retry. You can also open the pull request in the browser. The template and the policy check are the same.
@@ -472,10 +473,10 @@ Open the failing job. Formatting and tidy failures usually mean you should run `
 Update your branch from the default branch, fix the conflicts in the module you own, and push. Do not merge unrelated modules into the branch to make the conflict go away.
 
 **`prepare` stopped halfway.**
-The original checkout is left unchanged. Plans are stored under the Git common directory in `rivaas/pr-state.json`, not on the GitHub issue. Run `nix run .#pr -- status 123`. If a worktree is half-updated, remove that worktree with `git worktree remove` and run prepare again. The helper will not reset your original tree.
+Plans are stored under the Git common directory in `rivaas/pr-state.json`, not on the GitHub issue. Run `nix run .#pr -- status 123`. If a switch was interrupted, the message names the stash that holds your staged and unstaged files. Apply that stash with `git stash apply --index`. The helper does not delete branches or other checkouts.
 
 **`prepare` says it failed to fetch.**
-The message includes the remote name and Git's own error. A dirty worktree does not cause that failure. The Nix warning about a dirty Git tree is separate. Check `git remote -v` and `git status -sb`. The branch's upstream remote is the one that is fetched, which is not always `origin`. Run `git fetch <that-remote>` yourself. Until that succeeds, new pull request branches are not created. Referencing local commits still asks for confirmation and records them as unverified or local-only. Your commits and uncommitted files are left where they are.
+The message includes the remote name and Git's own error. Uncommitted files do not cause that failure. The Nix warning about a dirty Git tree is separate. Check `git remote -v` and `git status -sb`. The branch's upstream remote is the one that is fetched, which is not always `origin`. Run `git fetch <that-remote>` yourself. Until that succeeds, new pull request branches are not created. Referencing local commits still asks for confirmation and records them as unverified or local-only. Your commits and uncommitted files are left where they are.
 
 **You need to close the parent issue.**
 `status` tells you when every recorded plan is merged or already on the default branch. Close the issue yourself after you have checked that the feature is actually complete. Sub-issues closing does not close the parent.

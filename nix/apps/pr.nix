@@ -1,4 +1,4 @@
-# Pull request app: prepare module worktrees and open GitHub pull requests.
+# Pull request app: prepare a module branch and open GitHub pull requests.
 # Commit messages stay in nix/apps/commit.nix. Releases stay in nix/apps/release.nix.
 { pkgs, lib }:
 

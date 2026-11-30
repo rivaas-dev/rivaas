@@ -120,7 +120,7 @@ find_modules() {
   printf '%s\n' contrib
 }
 
-# True when this directory is a publishable module in the worktree or in HEAD.
+# True when this directory is a publishable module in the working tree or in HEAD.
 publishable_module_dir() {
   local dir="$1"
   [ -n "$dir" ] && [ "$dir" != "." ] || return 1
@@ -527,80 +527,6 @@ module_diff_text() {
   rm -f "$tmp"
 }
 
-# Copy listed worktree paths onto a clean tree. Missing source paths are deletions.
-# Binary-safe. Does not modify the source tree.
-copy_paths_to_tree() {
-  local dest="$1"
-  shift
-  local p src dst
-  [ -d "$dest" ] || {
-    ui_error "Destination tree does not exist: $dest"
-    return 1
-  }
-  for p in "$@"; do
-    src="$PWD/$p"
-    dst="$dest/$p"
-    if [ -e "$src" ] || [ -L "$src" ]; then
-      rm -rf -- "$dst"
-      mkdir -p -- "$(dirname -- "$dst")"
-      cp -a -- "$src" "$dst"
-    else
-      rm -rf -- "$dst"
-    fi
-  done
-}
-
-isolate_units() {
-  local dest="$1"
-  shift
-  local -a units=("$@")
-  local -a paths=()
-  local unit p
-  if [ "${#units[@]}" -eq 0 ]; then
-    ui_error "No modules selected to isolate"
-    return 1
-  fi
-  if ! selection_is_safe "${units[@]}"; then
-    ui_error "Refusing to isolate changes that cross module boundaries."
-    return 1
-  fi
-  for unit in "${units[@]}"; do
-    while IFS= read -r -d '' p; do
-      paths+=("$p")
-    done < <(list_module_paths "$unit")
-  done
-  if [ "${#paths[@]}" -eq 0 ]; then
-    ui_error "Selected modules have no file changes"
-    return 1
-  fi
-  copy_paths_to_tree "$dest" "${paths[@]}"
-}
-
-worktree_base_dir() {
-  local common id
-  common=$("$GIT" rev-parse --git-common-dir)
-  case "$common" in
-    /*) ;;
-    *) common="$PWD/$common" ;;
-  esac
-  id=$(printf '%s' "$common" | sha256sum | awk '{print $1}' | cut -c1-12)
-  if [ -n "${RIVAAS_WORKTREE_ROOT:-}" ]; then
-    printf '%s\n' "$RIVAAS_WORKTREE_ROOT/$id"
-  else
-    printf '%s\n' "${XDG_STATE_HOME:-$HOME/.local/state}/rivaas/worktrees/$id"
-  fi
-}
-
-worktree_path_for_branch() {
-  local branch="$1"
-  local safe hash base
-  # A hash keeps middleware/bodylimit and middleware-bodylimit from sharing a path.
-  safe=$(printf '%s' "$branch" | tr '/ ' '__')
-  hash=$(printf '%s' "$branch" | sha256sum | awk '{print $1}' | cut -c1-10)
-  base=$(worktree_base_dir)
-  printf '%s/%s-%s\n' "$base" "$safe" "$hash"
-}
-
 state_file() {
   local common
   common=$("$GIT" rev-parse --git-common-dir)
@@ -628,7 +554,7 @@ declare -gA RIVAAS_LS_REMOTE=()
 GOCMD="${GO:-go}"
 TSORT="${TSORT:-tsort}"
 
-# Scope of a path using the worktree and any given revisions.
+# Scope of a path using the working tree and any given revisions.
 # A module that exists only on the branch, or only on the base, still counts.
 scope_in_revs() {
   local path="$1"

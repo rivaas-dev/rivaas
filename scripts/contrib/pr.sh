@@ -381,55 +381,269 @@ branch_exists() {
   return 1
 }
 
-worktree_for_branch() {
+# Another checkout already has this branch. Print its path. Do not change it.
+other_checkout() {
   local branch="$1"
-  local path="" line
+  local path="" line here there
+  here=$(pwd -P)
   while IFS= read -r line; do
     case "$line" in
       worktree\ *) path=${line#worktree } ;;
       branch\ *)
-        if [ "${line#branch }" = "refs/heads/${branch}" ]; then
-          printf '%s\n' "$path"
-          return 0
+        if [ "${line#branch }" = "refs/heads/${branch}" ] && [ -n "$path" ]; then
+          there=$(cd "$path" && pwd -P)
+          if [ "$there" != "$here" ]; then
+            printf '%s\n' "$there"
+            return 0
+          fi
         fi
+        path=""
         ;;
     esac
   done < <("$GIT" worktree list --porcelain)
   return 1
 }
 
-ensure_worktree() {
-  local branch="$1"
-  local base_sha="$2"
-  local dest actual
-  if dest=$(worktree_for_branch "$branch"); then
-    actual=$("$GIT" -C "$dest" rev-parse --abbrev-ref HEAD 2>/dev/null || true)
-    [ "$actual" = "$branch" ] || die "Worktree ${dest} is ${actual}, not ${branch}. It was not reused."
-    WORKTREE_DEST=$dest
-    return 0
-  fi
-  dest=$(worktree_path_for_branch "$branch")
-  case "$dest" in
-    "$PWD"|"$PWD"/*)
-      die "Refusing to create a worktree inside the current working tree (${dest})."
-      ;;
-  esac
-  if [ -e "$dest" ]; then
-    die "Path ${dest} already exists and is not a worktree for ${branch}. It was not overwritten."
-  fi
-  mkdir -p -- "$(dirname -- "$dest")"
-  if "$GIT" show-ref --verify --quiet "refs/heads/${branch}"; then
-    "$GIT" worktree add "$dest" "$branch" >&2 || die "Could not add a worktree for ${branch}."
-  else
-    "$GIT" worktree add -b "$branch" "$dest" "$base_sha" >&2 || die "Could not create branch ${branch}."
-  fi
-  WORKTREE_DEST=$dest
+recovery_file() {
+  printf '%s\n' "$(dirname -- "$(state_file)")/switch-recovery.json"
 }
 
-worktree_commit_count() {
-  local dest="$1"
-  local base_sha="$2"
-  "$GIT" -C "$dest" rev-list --count "${base_sha}..HEAD"
+blob_hash() {
+  local path="$1"
+  if [ -e "$path" ] || [ -L "$path" ]; then
+    "$GIT" hash-object -- "$path"
+  else
+    printf '%s\n' "-"
+  fi
+}
+
+index_hash() {
+  local path="$1"
+  local line
+  line=$("$GIT" ls-files -s -- "$path" | awk 'NR == 1 { print $2 }')
+  if [ -n "$line" ]; then
+    printf '%s\n' "$line"
+  else
+    printf '%s\n' "-"
+  fi
+}
+
+write_intent_line() {
+  local out="$1"
+  local path="$2"
+  printf '%s\t%s\t%s\0' "$(blob_hash "$path")" "$(index_hash "$path")" "$path" >>"$out"
+}
+
+# NUL records: worktree hash, index hash, path. Hashes are content, not diffs.
+record_intent() {
+  local out="$1"
+  local raw rec xy path
+  : >"$out"
+  raw=$(mktemp)
+  "$GIT" status --porcelain=v1 -z -uall >"$raw" || true
+  while IFS= read -r -d '' rec; do
+    [ -n "$rec" ] || continue
+    xy=${rec:0:2}
+    path=${rec:3}
+    case "$xy" in
+      R*|C*)
+        write_intent_line "$out" "$path"
+        IFS= read -r -d '' path || break
+        write_intent_line "$out" "$path"
+        ;;
+      *) write_intent_line "$out" "$path" ;;
+    esac
+  done <"$raw"
+  rm -f -- "$raw"
+}
+
+# 0 when every recorded path still has the same worktree bytes and index blob.
+# An untracked file that the target commit already contains may become tracked.
+intent_matches() {
+  local file="$1"
+  local rec work index rest got_work got_index path
+  while IFS= read -r -d '' rec; do
+    [ -n "$rec" ] || continue
+    work=${rec%%$'\t'*}
+    rest=${rec#*$'\t'}
+    index=${rest%%$'\t'*}
+    path=${rest#*$'\t'}
+    got_work=$(blob_hash "$path")
+    got_index=$(index_hash "$path")
+    if [ "$got_work" != "$work" ]; then
+      ui_error "Contents of ${path} changed during the branch switch."
+      return 1
+    fi
+    if [ "$got_index" != "$index" ]; then
+      if [ "$index" = "-" ] && [ "$got_index" = "$got_work" ]; then
+        continue
+      fi
+      ui_error "Index entry for ${path} changed during the branch switch."
+      return 1
+    fi
+  done <"$file"
+}
+
+drop_our_stash() {
+  local sha="$1"
+  local top
+  top=$("$GIT" rev-parse --verify --quiet refs/stash || true)
+  if [ -n "$top" ] && [ "$top" = "$sha" ]; then
+    "$GIT" stash drop >/dev/null
+  fi
+}
+
+# Reapply our stash onto a clean tree. On failure the stash is kept.
+apply_our_stash() {
+  local sha="$1"
+  local intent="$2"
+  local head
+  head=$("$GIT" rev-parse HEAD)
+  if [ -n "$("$GIT" status --porcelain=v1 -uall)" ]; then
+    ui_error "The working tree is dirty, so stash ${sha} was not applied."
+    return 1
+  fi
+  if "$GIT" stash apply --index && intent_matches "$intent"; then
+    drop_our_stash "$sha"
+    return 0
+  fi
+  "$GIT" reset --hard "$head" >/dev/null
+  "$GIT" clean -fd >/dev/null
+  ui_error "Stash ${sha} did not apply cleanly. It was kept. The working tree was reset to ${head}."
+  return 1
+}
+
+resume_interrupted_switch() {
+  local marker stash
+  marker=$(recovery_file)
+  [ -f "$marker" ] || return 0
+  stash=$("$JQ" -r '.stash // empty' "$marker")
+  if [ -z "$stash" ] || ! "$GIT" cat-file -e "${stash}^{commit}" 2>/dev/null; then
+    die "A previous branch switch was interrupted, but its stash is missing. Recovery file: ${marker}. Nothing was reset."
+  fi
+  local intent
+  intent=$(mktemp)
+  : >"$intent"
+  ui_warn "Reapplying changes saved by an interrupted branch switch."
+  if ! apply_our_stash "$stash" "$intent"; then
+    rm -f -- "$intent"
+    die "The interrupted switch is still in stash ${stash}. Recovery file: ${marker}. Run: git stash apply --index"
+  fi
+  rm -f -- "$marker" "$intent"
+  ui_ok "Stashed changes are restored on $(${GIT} rev-parse --abbrev-ref HEAD)."
+}
+
+# Check out branch in this directory. Create it at start when it does not exist.
+# Stash only when Git refuses the switch, and only drop the stash after the
+# same staged, unstaged, and untracked contents are back.
+switch_to_branch() {
+  local branch="$1"
+  local start="${2:-}"
+  resume_interrupted_switch
+  local current elsewhere exists=0
+  current=$("$GIT" rev-parse --abbrev-ref HEAD)
+  if [ "$current" = HEAD ]; then
+    die "Detached HEAD. Check out a branch first. Nothing was changed."
+  fi
+  if elsewhere=$(other_checkout "$branch"); then
+    die "Branch ${branch} is checked out in ${elsewhere}. That checkout was not changed or removed. Nothing in this directory was modified."
+  fi
+  if [ "$current" = "$branch" ]; then
+    ui_info "Already on ${branch}."
+    return 0
+  fi
+  if "$GIT" show-ref --verify --quiet "refs/heads/${branch}"; then
+    exists=1
+  elif [ -z "$start" ] || ! "$GIT" cat-file -e "${start}^{commit}" 2>/dev/null; then
+    die "Branch ${branch} does not exist and there is no base commit to create it from."
+  fi
+  local intent
+  intent=$(mktemp)
+  record_intent "$intent"
+  local dirty=0
+  [ -s "$intent" ] && dirty=1
+
+  try_switch() {
+    if [ "$exists" -eq 1 ]; then
+      "$GIT" switch --no-guess "$branch"
+    else
+      "$GIT" switch --no-track -c "$branch" "$start"
+    fi
+  }
+
+  if [ "$dirty" -eq 0 ]; then
+    try_switch || die "Could not check out ${branch}. The working tree was clean and was not changed."
+    rm -f -- "$intent"
+    return 0
+  fi
+  if try_switch; then
+    if intent_matches "$intent"; then
+      rm -f -- "$intent"
+      return 0
+    fi
+    ui_error "Checking out ${branch} changed local edits. Returning to ${current}."
+    "$GIT" switch --no-guess "$current" || die "Could not return to ${current}. You are on ${branch}. Review git status before retrying."
+    rm -f -- "$intent"
+    die "Stayed on ${current}. Nothing was committed. Review git status, then retry."
+  fi
+
+  local from_sha stash_sha marker
+  from_sha=$("$GIT" rev-parse HEAD)
+  if ! "$GIT" stash push --include-untracked -m "rivaas-pr: preserve work while switching to ${branch}" >/dev/null; then
+    rm -f -- "$intent"
+    die "Could not stash local changes, so ${branch} was not checked out. Your files were left as they are."
+  fi
+  if [ -n "$("$GIT" status --porcelain=v1 -uall)" ]; then
+    stash_sha=$("$GIT" rev-parse --verify --quiet refs/stash || true)
+    if [ -n "$stash_sha" ] && "$GIT" stash apply --index >/dev/null 2>&1; then
+      drop_our_stash "$stash_sha"
+      stash_sha=""
+    fi
+    rm -f -- "$intent"
+    if [ -n "$stash_sha" ]; then
+      die "Some local files could not be stashed, so ${branch} was not checked out. Your changes are in stash ${stash_sha}. Run: git stash apply --index"
+    fi
+    die "Some local files could not be stashed, so ${branch} was not checked out. Review git status."
+  fi
+  stash_sha=$("$GIT" rev-parse --verify refs/stash)
+  marker=$(recovery_file)
+  mkdir -p -- "$(dirname -- "$marker")"
+  "$JQ" -n \
+    --arg stash "$stash_sha" \
+    --arg from "$current" \
+    --arg from_sha "$from_sha" \
+    --arg to "$branch" \
+    '{stash: $stash, from_branch: $from, from_sha: $from_sha, to_branch: $to, phase: "stashed"}' \
+    >"$marker"
+
+  local switched=0
+  if try_switch; then
+    switched=1
+  fi
+  if [ "$switched" -ne 1 ]; then
+    if apply_our_stash "$stash_sha" "$intent"; then
+      rm -f -- "$marker" "$intent"
+    fi
+    die "Could not check out ${branch}. Local changes were restored on ${current} when the stash applied cleanly. If they were not, they remain in stash ${stash_sha}."
+  fi
+  if "$GIT" stash apply --index >/dev/null && intent_matches "$intent"; then
+    drop_our_stash "$stash_sha"
+    rm -f -- "$marker" "$intent"
+    return 0
+  fi
+  ui_warn "Local changes could not be applied onto ${branch} without losing staging. Restoring ${current}."
+  "$GIT" reset --hard HEAD >/dev/null
+  "$GIT" clean -fd >/dev/null
+  if ! "$GIT" switch --no-guess "$current"; then
+    rm -f -- "$intent"
+    die "Could not return to ${current}. Your changes are in stash ${stash_sha}. Recovery file: ${marker}. Run: git switch ${current} && git stash apply --index"
+  fi
+  if apply_our_stash "$stash_sha" "$intent"; then
+    rm -f -- "$marker" "$intent"
+    die "Could not move onto ${branch} without changing staged files. You are back on ${current} and the working tree matches what you had."
+  fi
+  rm -f -- "$intent"
+  die "Could not restore the working tree automatically. Your changes are in stash ${stash_sha}. You are on ${current}. Run: git stash apply --index"
 }
 
 # Historical references used to be stored as plans with landed_commit set.
@@ -722,26 +936,17 @@ prepare_one_plan() {
   local branch="$4"
   shift 4
   local -a units=("$@")
-  local dest count
   if ! selection_is_safe "${units[@]}"; then
-    die "Cannot isolate ${id}. A rename or copy crosses a module boundary that is not part of this pull request."
+    die "Cannot prepare ${id} for #${issue}. A rename or copy crosses a module boundary that is not part of this pull request. Nothing was checked out."
   fi
-  ensure_worktree "$branch" "$base_sha"
-  dest=$WORKTREE_DEST
-  count=$(worktree_commit_count "$dest" "$base_sha")
-  if [ "$count" -gt 0 ]; then
-    ui_info "Branch ${branch} already has ${count} commit(s). Adopting it without copying."
-    PREPARED_WORKTREE=$dest
-    return 0
+  if "$GIT" show-ref --verify --quiet "refs/heads/${branch}"; then
+    local count
+    count=$("$GIT" rev-list --count "${base_sha}..${branch}" 2>/dev/null || printf '0')
+    if [ "$count" -gt 0 ]; then
+      ui_info "Branch ${branch} already has ${count} commit(s). Checking it out without adding a commit."
+    fi
   fi
-  if [ -n "$("$GIT" -C "$dest" status --porcelain)" ]; then
-    ui_info "Worktree ${dest} already has uncommitted changes. Leaving it as it is."
-    ui_info "New edits for ${id} are still in the original checkout. They were not copied."
-    PREPARED_WORKTREE=$dest
-    return 0
-  fi
-  isolate_units "$dest" "${units[@]}" || die "Could not copy ${id} into ${dest}. The original working tree was not modified."
-  PREPARED_WORKTREE=$dest
+  switch_to_branch "$branch" "$base_sha"
 }
 
 active_plan_ids() {
@@ -1235,16 +1440,16 @@ prepare_new() {
   if [ "${RIVAAS_NONINTERACTIVE:-}" = 1 ]; then
     if [ "${RIVAAS_CONFIRM:-}" != 1 ]; then
       rm -f "$edges_file" "$nodes_file"
-      die "Set RIVAAS_CONFIRM=1 to create sub-issues and worktrees. Nothing was created."
+      die "Set RIVAAS_CONFIRM=1 to create sub-issues and check out the branch. Nothing was created."
     fi
   elif ! confirm_default_yes "Continue?"; then
     rm -f "$edges_file" "$nodes_file"
-    die "Stopped before creating sub-issues or worktrees."
+    die "Stopped before creating sub-issues or checking out a branch."
   fi
 
   upsert_issue "$issue" "$ISSUE_TITLE" "$base"
 
-  local id branch modules_json depends_json dest plan
+  local id branch modules_json depends_json plan
   local existing_branch existing_sub existing_pr
   local -a deps=()
   local line dep_on number
@@ -1334,62 +1539,73 @@ prepare_new() {
     fi
   done <"$nodes_file"
 
+  if [ "${#ready[@]}" -eq 0 ]; then
+    ui_info "Nothing is ready to prepare. Status shows what is waiting."
+    rm -f "$edges_file" "$nodes_file"
+    return 0
+  fi
+
+  local -a ordered=()
+  local next
+  while IFS= read -r next; do
+    [ -n "$next" ] || continue
+    local r
+    for r in "${ready[@]+"${ready[@]}"}"; do
+      [ "$r" = "$next" ] && ordered+=("$next")
+    done
+  done < <(order_plans "$nodes_file" "$edges_file")
+
+  local chosen=""
   local want="${RIVAAS_PREPARE:-ready}"
-  local -a chosen=()
   if [ "${RIVAAS_NONINTERACTIVE:-}" = 1 ]; then
     if [ "$want" = ready ]; then
-      chosen=("${ready[@]+"${ready[@]}"}")
+      chosen=${ordered[0]:-}
     else
-      local item
-      for item in $want; do
-        local ok=0
-        local r
-        for r in "${ready[@]+"${ready[@]}"}"; do
-          [ "$r" = "$item" ] && ok=1
-        done
-        [ "$ok" -eq 1 ] || die "${item} is not ready to prepare. Its change-level dependencies are still unpublished."
-        chosen+=("$item")
+      case "$want" in
+        *" "*) die "Check out one module at a time. Set RIVAAS_PREPARE to a single module." ;;
+      esac
+      local r ok=0
+      for r in "${ready[@]+"${ready[@]}"}"; do
+        [ "$r" = "$want" ] && ok=1
       done
+      [ "$ok" -eq 1 ] || die "${want} is not ready to prepare. Its change-level dependencies are still unpublished."
+      chosen=$want
     fi
+  elif [ "${#ordered[@]}" -eq 1 ]; then
+    chosen=${ordered[0]}
   else
-    if [ "${#ready[@]}" -eq 0 ]; then
-      ui_info "Nothing is ready to prepare. Status shows what is waiting."
-      rm -f "$edges_file" "$nodes_file"
-      return 0
-    fi
-    ui_info "Ready to prepare now:"
-    printf '  %s\n' "${ready[@]}"
-    local picked
-    picked=$(gum_choose many "Prepare these pull requests now:" "${ready[@]}") || true
-    [ -n "$picked" ] || {
+    ui_info "Ready to prepare now, one module at a time:"
+    printf '  %s\n' "${ordered[@]}"
+    chosen=$(gum_choose one "Check out one module now:" "${ordered[@]}") || true
+    [ -n "$chosen" ] || {
       ui_info "Nothing prepared. The plan is saved."
       rm -f "$edges_file" "$nodes_file"
       return 0
     }
-    while IFS= read -r id; do
-      [ -z "$id" ] && continue
-      chosen+=("$id")
-    done <<<"$picked"
   fi
 
-  for id in "${chosen[@]+"${chosen[@]}"}"; do
-    local plan modules_line
-    plan=$(get_plan "$issue" "$id")
-    branch=$(printf '%s' "$plan" | "$JQ" -r '.branch')
-    mapfile -t modules_line < <(plan_modules "$plan")
-    prepare_one_plan "$issue" "$base_sha" "$id" "$branch" "${modules_line[@]}"
-    dest=$PREPARED_WORKTREE
-    plan=$(printf '%s' "$plan" | "$JQ" --arg worktree "$dest" '.worktree = $worktree')
-    upsert_plan "$issue" "$plan"
-    echo ""
-    ui_ok "Prepared ${id}"
-    ui_info "  Branch: ${branch}"
-    ui_info "  Worktree: ${dest}"
-    ui_info "  Next: cd ${dest} && nix run .#commit"
-    ui_info "  Then: nix run .#pr -- create"
-  done
+  [ -n "$chosen" ] || die "No module was selected to check out. The plan was saved."
+  local plan modules_line id="$chosen" branch
+  plan=$(get_plan "$issue" "$id")
+  branch=$(printf '%s' "$plan" | "$JQ" -r '.branch')
+  mapfile -t modules_line < <(plan_modules "$plan")
+  prepare_one_plan "$issue" "$base_sha" "$id" "$branch" "${modules_line[@]}"
   echo ""
-  ui_info "The original working tree was not modified. Unrelated changes are still there."
+  ui_ok "Prepared ${id}"
+  ui_info "  Branch: ${branch}"
+  ui_info "  Directory: ${PWD}"
+  ui_info "  Next: nix run .#commit"
+  ui_info "  Then: nix run .#pr -- create"
+  local left=""
+  for next in "${ordered[@]+"${ordered[@]}"}"; do
+    [ "$next" = "$chosen" ] && continue
+    left="${left} ${next}"
+  done
+  if [ -n "$left" ]; then
+    ui_info "Still planned:${left}. Run prepare again after this pull request."
+  fi
+  echo ""
+  ui_info "Changes in other modules stay in this directory. A commit of ${id} does not include them."
   ui_info "This command did not commit, push, or open a pull request."
   rm -f "$edges_file" "$nodes_file"
 }
@@ -1486,12 +1702,10 @@ adopt_branch() {
       die "Module ${id} already has plan branch ${prior_branch}. Adopt was not recorded. Resolve that plan before adding another branch."
     fi
   fi
-  local dest
-  ensure_worktree "$branch" "$base_sha"
-  dest=$WORKTREE_DEST
+  switch_to_branch "$branch" "$base_sha"
   local modules_json plan
   modules_json=$(json_array "$id")
-  plan=$(make_plan_json "$id" "$modules_json" "$branch" "$dest" '[]' "" true "")
+  plan=$(make_plan_json "$id" "$modules_json" "$branch" "" '[]' "" true "")
   if [ -n "$prior" ]; then
     plan=$(printf '%s' "$plan" | "$JQ" 'del(.depends_on)')
   fi
@@ -1499,7 +1713,7 @@ adopt_branch() {
   upsert_issue "$issue" "$ISSUE_TITLE" "$base"
   upsert_plan "$issue" "$plan"
   ui_ok "Adopted ${branch} for ${id}."
-  ui_info "No new commit was created. Run 'nix run .#pr -- create' from ${dest} when the branch is ready."
+  ui_info "No new commit was created. Run 'nix run .#pr -- create' from this directory when the branch is ready."
 }
 
 link_pr() {
@@ -1795,7 +2009,15 @@ reference_commits() {
     | .issues[\$issue] |= normalize_issue" \
     || die "Could not update local pull request state."
   ui_ok "Referenced ${#chosen[@]} commit(s) on ${base} for #${issue}."
-  ui_info "This did not create a commit, branch, or pull request, and it did not change the GitHub issue."
+  if ! sync_issue_references "$issue"; then
+    ui_warn "GitHub was not updated. The references remain in local state."
+  elif [ "${SYNC_UPDATED:-0}" -gt 0 ]; then
+    ui_info "Updated the related commits section on ${SYNC_UPDATED} open pull request(s)."
+  fi
+  if [ "${UNPUBLISHED_REFS:-0}" -gt 0 ]; then
+    ui_info "${UNPUBLISHED_REFS} reference(s) are not on the published default branch. They were not added to a pull request."
+  fi
+  ui_info "This did not create a commit or branch, and it did not comment on a pull request."
 }
 
 cmd_prepare() {
@@ -1835,6 +2057,437 @@ cmd_prepare() {
   esac
 }
 
+EM_DASH=$(printf '\342\200\224')
+SYNC_UPDATED=0
+UNPUBLISHED_REFS=0
+PUBLISHED_LINES=""
+
+reference_on_published_base() {
+  local sha="$1"
+  "$GIT" cat-file -e "${sha}^{commit}" 2>/dev/null || return 1
+  [ -n "${BASE_REMOTE_SHA:-}" ] || return 1
+  [ "${BASE_FETCH_STATUS:-}" = ok ] || return 1
+  "$GIT" merge-base --is-ancestor "$sha" "$BASE_REMOTE_SHA" 2>/dev/null
+}
+
+# Markdown lines for references that are on the published default branch.
+# UNPUBLISHED_REFS counts the rest. Subjects come from git, not from memory.
+collect_published_lines() {
+  local issue="$1"
+  local file repo ref sha subject abbrev url line
+  PUBLISHED_LINES=""
+  UNPUBLISHED_REFS=0
+  file=$(state_file)
+  [ -f "$file" ] || return 0
+  repo=$(github_repo) || return 1
+  while IFS= read -r ref; do
+    [ -n "$ref" ] || continue
+    sha=$(printf '%s' "$ref" | "$JQ" -r '.sha // empty')
+    [ -n "$sha" ] || continue
+    if ! reference_on_published_base "$sha"; then
+      UNPUBLISHED_REFS=$((UNPUBLISHED_REFS + 1))
+      continue
+    fi
+    subject=$("$GIT" log -1 --format='%s' "$sha")
+    subject=${subject%%$'\n'*}
+    abbrev=$("$GIT" rev-parse --short=7 "$sha")
+    url="https://github.com/${repo}/commit/${sha}"
+    line=$(printf -- '- [`%s`](%s) %s %s' "$abbrev" "$url" "$EM_DASH" "$subject")
+    if [ -n "$PUBLISHED_LINES" ]; then
+      PUBLISHED_LINES="${PUBLISHED_LINES}"$'\n'"${line}"
+    else
+      PUBLISHED_LINES=$line
+    fi
+  done < <("$JQ" -c --arg issue "$issue" '.issues[$issue].references[]?' "$file")
+}
+
+build_related_lines() {
+  local issue="$1"
+  local existing="$2"
+  local out="$3"
+  : >"$out"
+  collect_published_lines "$issue" || return 1
+  if [ -n "$PUBLISHED_LINES" ]; then
+    printf '%s\n' "$PUBLISHED_LINES" >"$out"
+  fi
+  [ -f "$existing" ] || return 0
+  local block line sha
+  block=$(awk '
+    /^## Related commits[[:space:]]*$/ { grab = 1; next }
+    grab && /^## / { exit }
+    grab { print }
+  ' "$existing")
+  while IFS= read -r line || [ -n "$line" ]; do
+    [ -n "$line" ] || continue
+    sha=$(printf '%s\n' "$line" | sed -n 's|.*/commit/\([0-9a-fA-F]\{40\}\).*|\1|p')
+    [ -n "$sha" ] || continue
+    if [ -s "$out" ] && grep -F -q "/commit/${sha})" "$out"; then
+      continue
+    fi
+    printf '%s\n' "$line" >>"$out"
+  done <<<"$block"
+}
+
+rewrite_related_section() {
+  local body="$1"
+  local lines="$2"
+  local sec tmp
+  sec=$(mktemp)
+  if [ -s "$lines" ]; then
+    {
+      printf '## Related commits\n\n'
+      cat "$lines"
+      printf '\n'
+    } >"$sec"
+  fi
+  tmp=$(mktemp)
+  awk -v secfile="$sec" '
+    BEGIN {
+      while ((getline line < secfile) > 0) block = block line "\n"
+      close(secfile)
+      has = (length(block) > 0)
+    }
+    /^## Related commits[[:space:]]*$/ {
+      skipping = 1
+      if (has && !done) { printf "%s", block; done = 1 }
+      next
+    }
+    skipping && /^## / { skipping = 0 }
+    skipping { next }
+    /^## Checklist[[:space:]]*$/ && has && !done { printf "%s", block; done = 1 }
+    { print }
+    END { if (has && !done) printf "%s", block }
+  ' "$body" >"$tmp"
+  mv -- "$tmp" "$body"
+  rm -f -- "$sec"
+}
+
+# Update every open pull request whose head matches a plan for this issue.
+sync_issue_references() {
+  local issue="$1"
+  SYNC_UPDATED=0
+  local repo file plan num branch json state head body_file lines updated failed=0
+  repo=$(github_repo) || {
+    ui_warn "No GitHub repository URL is available, so related commits stayed local."
+    return 1
+  }
+  if [ "${RIVAAS_OFFLINE:-}" = 1 ]; then
+    ui_info "Offline: related commits stayed in local state."
+    return 0
+  fi
+  file=$(state_file)
+  [ -f "$file" ] || return 0
+  while IFS= read -r plan; do
+    [ -n "$plan" ] || continue
+    num=$(printf '%s' "$plan" | "$JQ" -r '.pr_number // empty')
+    branch=$(printf '%s' "$plan" | "$JQ" -r '.branch // empty')
+    [[ "$num" =~ ^[0-9]+$ ]] || continue
+    [ -n "$branch" ] || continue
+    if ! json=$("$GH" pr view "$num" --repo "$repo" --json state,body,headRefName 2>/dev/null); then
+      ui_warn "Could not read pull request #${num}. Local references were kept."
+      failed=1
+      continue
+    fi
+    state=$(printf '%s' "$json" | "$JQ" -r '.state')
+    head=$(printf '%s' "$json" | "$JQ" -r '.headRefName')
+    [ "$state" = OPEN ] || continue
+    if [ "$head" != "$branch" ]; then
+      ui_warn "Pull request #${num} is on ${head}, not ${branch}. It was not edited."
+      continue
+    fi
+    body_file=$(mktemp)
+    lines=$(mktemp)
+    updated=$(mktemp)
+    printf '%s\n' "$(printf '%s' "$json" | "$JQ" -r '.body // ""')" >"$body_file"
+    if ! build_related_lines "$issue" "$body_file" "$lines"; then
+      ui_warn "Could not build related commits for #${num}."
+      failed=1
+      rm -f -- "$body_file" "$lines" "$updated"
+      continue
+    fi
+    cp -- "$body_file" "$updated"
+    rewrite_related_section "$updated" "$lines"
+    if cmp -s "$body_file" "$updated"; then
+      rm -f -- "$body_file" "$lines" "$updated"
+      continue
+    fi
+    if ! "$GH" pr edit "$num" --repo "$repo" --body-file "$updated" >/dev/null; then
+      ui_error "Could not update the description of pull request #${num}. Local references were kept."
+      failed=1
+      rm -f -- "$body_file" "$lines" "$updated"
+      continue
+    fi
+    SYNC_UPDATED=$((SYNC_UPDATED + 1))
+    rm -f -- "$body_file" "$lines" "$updated"
+  done < <("$JQ" -c --arg issue "$issue" '.issues[$issue].plans[]?' "$file")
+  [ "$failed" -eq 0 ]
+}
+
+run_timeout() {
+  local secs="$1"
+  shift
+  "$@" &
+  local pid=$!
+  local i=0
+  while kill -0 "$pid" 2>/dev/null; do
+    if [ "$i" -ge "$secs" ]; then
+      kill "$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || true
+      return 124
+    fi
+    sleep 1
+    i=$((i + 1))
+  done
+  wait "$pid"
+}
+
+sensitive_path() {
+  case "$1" in
+    *.pem|*.key|*.p12|*.pfx|*.env|*.env.*|*id_rsa|*id_rsa.*|*id_dsa|*id_ecdsa|*id_ed25519) return 0 ;;
+    *credentials*|*secret*|*password*|*/.ssh/*|*/.netrc|*/.npmrc|*/.pypirc) return 0 ;;
+  esac
+  return 1
+}
+
+ai_diff_file() {
+  local base="$1"
+  local out="$2"
+  local list name size
+  local -a safe=()
+  list=$(mktemp)
+  : >"$out"
+  "$GIT" diff -z --name-only --find-renames "${base}...HEAD" >"$list" || true
+  while IFS= read -r -d '' name; do
+    [ -n "$name" ] || continue
+    if sensitive_path "$name"; then
+      ui_warn "Left ${name} out of the description prompt."
+      continue
+    fi
+    safe+=("$name")
+  done <"$list"
+  rm -f -- "$list"
+  [ "${#safe[@]}" -gt 0 ] || return 0
+  "$GIT" diff --find-renames "${base}...HEAD" -- "${safe[@]}" >"$out" || true
+  if grep -E -q 'PRIVATE KEY|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{20,}|github_pat_' "$out"; then
+    ui_warn "The diff looks like it contains a secret. It was left out of the description prompt."
+    : >"$out"
+    return 0
+  fi
+  size=$(wc -c <"$out" | tr -d ' ')
+  if [ "$size" -gt 20000 ]; then
+    head -c 20000 "$out" >"${out}.cut"
+    mv -- "${out}.cut" "$out"
+    printf '\n\n[diff truncated]\n' >>"$out"
+  fi
+}
+
+issue_context_text() {
+  local number="$1"
+  local repo json
+  repo=$(github_repo) || return 1
+  json=$("$GH" issue view "$number" --repo "$repo" --json title,body 2>/dev/null) || return 1
+  printf 'Issue #%s: %s\n' "$number" "$(printf '%s' "$json" | "$JQ" -r '.title')"
+  printf '%s' "$json" | "$JQ" -r '.body // ""' | head -c 4000
+  printf '\n'
+}
+
+parse_ai_prose() {
+  local src="$1"
+  local cleaned
+  cleaned=$(mktemp)
+  awk '
+    BEGIN { drop = 1 }
+    /^# Summary[[:space:]]*$/ { drop = 0; print; next }
+    /^## Changes[[:space:]]*$/ { drop = 0; print; next }
+    /^## / { drop = 1; next }
+    drop { next }
+    { print }
+  ' "$src" \
+    | sed -E 's/(Closes|Fixes|Resolves|Refs)[[:space:]]+#[0-9]+//g' \
+    | grep -Ev -i 'tests? passed|all tests|go test|coverage report|codecov' \
+    >"$cleaned" || true
+  AI_SUMMARY=$(awk '
+    /^# Summary[[:space:]]*$/ { grab = 1; next }
+    grab && /^## / { exit }
+    grab { print }
+  ' "$cleaned")
+  AI_CHANGES=$(awk '
+    /^## Changes[[:space:]]*$/ { grab = 1; next }
+    grab && /^## / { exit }
+    grab { print }
+  ' "$cleaned")
+  rm -f -- "$cleaned"
+}
+
+prose_is_usable() {
+  local text
+  text=$(printf '%s' "$1" | tr -d '[:space:]')
+  [ "${#text}" -ge 10 ] || return 1
+  printf '%s\n' "$1" | grep -Fq "Write what changed and why." && return 1
+  return 0
+}
+
+summary_from_body() {
+  awk '
+    /^# Summary[[:space:]]*$/ { grab = 1; next }
+    grab && /^## / { exit }
+    grab { print }
+  ' "$1"
+}
+
+# Descriptive prose only. Issue numbers, SHAs, versions, and test results are added later.
+generate_pr_prose() {
+  local base="$1"
+  local issue="$2"
+  local primary="$3"
+  local sub="$4"
+  local depends="$5"
+  AI_SUMMARY=""
+  AI_CHANGES=""
+  AI_ERROR=""
+  if [ -z "${CURSOR_AGENT:-}" ] || [ ! -x "$CURSOR_AGENT" ]; then
+    AI_ERROR="Cursor Agent is not available. The description was not invented."
+    return 1
+  fi
+  local diff commits files prompt out err context
+  diff=$(mktemp)
+  prompt=$(mktemp)
+  out=$(mktemp)
+  err=$(mktemp)
+  ai_diff_file "$base" "$diff"
+  commits=$("$GIT" log --reverse --format='%h %s' "${base}..HEAD")
+  files=$("$GIT" diff --name-only --find-renames "${base}...HEAD" | while IFS= read -r name; do
+    sensitive_path "$name" || printf '%s\n' "$name"
+  done)
+  context=""
+  if [ "${RIVAAS_OFFLINE:-}" != 1 ]; then
+    context=$(issue_context_text "$issue" 2>/dev/null || true)
+    if [ -n "$sub" ] && [ "$sub" != null ] && [ "$sub" != "$issue" ]; then
+      context="${context}"$'\n'"$(issue_context_text "$sub" 2>/dev/null || true)"
+    fi
+  fi
+  {
+    cat <<EOF
+Write only the descriptive sections of a pull request.
+Use this shape and no other headings:
+
+# Summary
+
+One or two short paragraphs. State the problem, what was implemented, and why.
+Name types and functions that appear in the diff. Mention compatibility when the diff shows an existing caller still works.
+
+## Changes
+
+- A few bullets describing the code changes that are actually in the diff.
+
+Rules:
+- Do not invent issue numbers, commit SHAs, dependency versions, or test results.
+- Do not write Related Issue, Module Scope, Dependencies, Testing, Related commits, or Checklist.
+- Do not claim that tests passed.
+- Do not check boxes.
+- If a fact is not in the context below, leave it out.
+
+Module: ${primary}
+Verified dependencies (do not restate versions): ${depends}
+EOF
+    printf '\n%s\n\nCommits:\n%s\n\nFiles:\n%s\n\nDiff:\n' "$context" "$commits" "$files"
+    cat "$diff"
+  } >"$prompt"
+  run_timeout 90 "$CURSOR_AGENT" --model auto -p --output-format text "$(cat "$prompt")" >"$out" 2>"$err"
+  local code=$?
+  if [ "$code" -ne 0 ]; then
+    if [ "$code" -eq 124 ]; then
+      AI_ERROR="Cursor Agent timed out after 90 seconds. Workspace trust was not changed."
+    else
+      AI_ERROR=$(tail -c 1500 "$err" 2>/dev/null || true)
+      [ -n "$AI_ERROR" ] || AI_ERROR="Cursor Agent failed with status ${code}."
+      if printf '%s\n' "$AI_ERROR" | grep -qi 'trust'; then
+        AI_ERROR="${AI_ERROR}"$'\n'"Workspace trust was not changed. Trust this repository yourself, or write the summary in the editor."
+      fi
+    fi
+    rm -f -- "$diff" "$prompt" "$out" "$err"
+    return 1
+  fi
+  if [ ! -s "$out" ]; then
+    AI_ERROR="Cursor Agent returned no text. $(tail -c 500 "$err" 2>/dev/null || true)"
+    rm -f -- "$diff" "$prompt" "$out" "$err"
+    return 1
+  fi
+  parse_ai_prose "$out"
+  rm -f -- "$diff" "$prompt" "$out" "$err"
+  AI_SUMMARY=$(printf '%s\n' "$AI_SUMMARY" | trim_text)
+  AI_CHANGES=$(printf '%s\n' "$AI_CHANGES" | trim_text)
+  prose_is_usable "$AI_SUMMARY"
+}
+
+trim_text() {
+  awk '
+    { lines[NR] = $0 }
+    END {
+      start = 1
+      end = NR
+      while (start <= end && lines[start] ~ /^[[:space:]]*$/) start++
+      while (end >= start && lines[end] ~ /^[[:space:]]*$/) end--
+      for (i = start; i <= end; i++) print lines[i]
+    }
+  '
+}
+
+pr_files_list() {
+  local base="$1"
+  local out="$2"
+  local raw st path old
+  : >"$out"
+  raw=$(mktemp)
+  if ! "$GIT" diff -z --name-status --find-renames "${base}...HEAD" >"$raw"; then
+    rm -f -- "$raw"
+    return 1
+  fi
+  local failed=0
+  while IFS= read -r -d '' st; do
+    if ! IFS= read -r -d '' path; then
+      failed=1
+      break
+    fi
+    case "$st" in
+      R*|C*)
+        old=$path
+        if ! IFS= read -r -d '' path; then
+          failed=1
+          break
+        fi
+        printf '%s\n' "$old" >>"$out"
+        printf '%s\n' "$path" >>"$out"
+        ;;
+      *) printf '%s\n' "$path" >>"$out" ;;
+    esac
+  done <"$raw"
+  rm -f -- "$raw"
+  [ "$failed" -eq 0 ]
+}
+
+enforce_pr_policy() {
+  local title="$1"
+  local body="$2"
+  local base="$3"
+  local draft="$4"
+  local files err
+  files=$(mktemp)
+  err=$(mktemp)
+  pr_files_list "$base" "$files" || die "Could not list changed files. No pull request was created."
+  local -a args=(--title "$title" --body-file "$body" --files-file "$files" --draft "$draft" --repo-root "$PWD")
+  if [ "${RIVAAS_OFFLINE:-}" = 1 ]; then
+    args+=(--offline)
+  fi
+  if ! bash "$script_dir/pr-policy.sh" "${args[@]}" >"$err" 2>&1; then
+    cat "$err" >&2
+    rm -f -- "$files" "$err"
+    die "The pull request body does not pass PR Policy. No pull request was created."
+  fi
+  ui_info "$(tail -n 1 "$err")"
+  rm -f -- "$files" "$err"
+}
+
 render_pr_body() {
   local summary="$1"
   local parent="$2"
@@ -1843,15 +2496,14 @@ render_pr_body() {
   local primary="$5"
   local breaking="${6:-No}"
   local depends="${7:-None}"
-  local testing="${8:-Describe the validation you ran.}"
-  cat <<EOF
-# Summary
-
-${summary}
-
-## Related Issue
-
-EOF
+  local testing="${8:-No validation commands were recorded for this pull request.}"
+  local changes="${9:-}"
+  local related="${10:-}"
+  printf '%s\n\n%s\n' "# Summary" "$summary"
+  if [ -n "$changes" ]; then
+    printf '\n## Changes\n\n%s\n' "$changes"
+  fi
+  printf '\n## Related Issue\n\n'
   if [ -n "$direct" ] && [ "$direct" != "$parent" ]; then
     printf 'Refs #%s\n' "$parent"
     if [ "$close_direct" = 1 ]; then
@@ -1879,6 +2531,11 @@ EOF
 ## Testing
 
 ${testing}
+EOF
+  if [ -n "$related" ]; then
+    printf '\n## Related commits\n\n%s\n' "$related"
+  fi
+  cat <<'EOF'
 
 ## Checklist
 
@@ -2008,7 +2665,19 @@ cmd_create() {
       ui_info "Recorded pull request #${existing_num} on the local plan."
     fi
     ui_ok "Pull request already exists: ${existing_url}"
-    ui_info "It was not modified."
+    if [ -n "$issue_now" ]; then
+      if sync_issue_references "$issue_now"; then
+        if [ "${SYNC_UPDATED:-0}" -gt 0 ]; then
+          ui_info "Updated related commits on the open pull request."
+        else
+          ui_info "Related commits were already current."
+        fi
+      else
+        ui_warn "Could not update related commits. They remain in local state."
+      fi
+    else
+      ui_info "No local plan is linked to this branch, so the description was not edited."
+    fi
     exit 0
   fi
   existing_state=$(printf '%s' "$existing_json" | "$JQ" -r '.[0].state // empty')
@@ -2046,23 +2715,23 @@ cmd_create() {
     fi
   fi
 
-  local summary commit_subject saved_desc
+  local title_seed commit_subject saved_desc
   commit_subject=$("$GIT" log -1 --pretty=%s)
   saved_desc=""
   if [ -n "$plan" ]; then
     saved_desc=$(printf '%s' "$plan" | "$JQ" -r '.description // empty')
   fi
   if [ -n "$saved_desc" ]; then
-    summary=$(default_title "$primary" "$saved_desc")
+    title_seed=$(default_title "$primary" "$saved_desc")
   else
-    summary=$(default_title "$primary" "$commit_subject")
+    title_seed=$(default_title "$primary" "$commit_subject")
   fi
 
   local title
   if [ "${RIVAAS_NONINTERACTIVE:-}" = 1 ]; then
-    title=${RIVAAS_TITLE:-$summary}
+    title=${RIVAAS_TITLE:-$title_seed}
   else
-    title=$(prompt_line "Pull request title" "$summary")
+    title=$(prompt_line "Pull request title" "$title_seed")
   fi
   [ -n "$title" ] || die "A title is required."
 
@@ -2097,18 +2766,52 @@ cmd_create() {
   fi
 
   local breaking="No"
-  local testing="Describe the validation you ran."
-  local body_file
+  local testing="No validation commands were recorded for this pull request."
+  local prose="" changes=""
+  if generate_pr_prose "$base_sha" "$issue" "$primary" "$sub_issue" "$depends"; then
+    prose=$AI_SUMMARY
+    changes=$AI_CHANGES
+    ui_info "Drafted the description from the branch diff."
+  else
+    ui_error "Could not draft the description."
+    [ -n "${AI_ERROR:-}" ] && printf '%s\n' "$AI_ERROR" >&2
+    if [ -n "${RIVAAS_SUMMARY:-}" ]; then
+      prose=$RIVAAS_SUMMARY
+      ui_info "Using the summary provided for this run."
+    elif [ "${RIVAAS_NONINTERACTIVE:-}" = 1 ]; then
+      die "No pull request was created. Fix Cursor Agent, or set RIVAAS_SUMMARY to the description you want."
+    else
+      prose="Write what changed and why."
+      ui_info "Write the summary in the editor. An empty summary does not open a pull request."
+    fi
+  fi
+  local related=""
+  if collect_published_lines "$issue"; then
+    related=$PUBLISHED_LINES
+    if [ "${UNPUBLISHED_REFS:-0}" -gt 0 ]; then
+      ui_info "${UNPUBLISHED_REFS} historical reference(s) are not on the published default branch. They were left out of the description."
+    fi
+  else
+    ui_warn "Related commits were left out of the draft. They remain in local state."
+  fi
+  local body_file edited_summary
   body_file=$(mktemp)
-  render_pr_body "$summary" "$issue" "$sub_issue" "$close_direct" "$primary" "$breaking" "$depends" "$testing" >"$body_file"
+  render_pr_body "$prose" "$issue" "$sub_issue" "$close_direct" "$primary" "$breaking" "$depends" "$testing" "$changes" "$related" >"$body_file"
 
   if [ "${RIVAAS_NONINTERACTIVE:-}" != 1 ]; then
-    ui_info "Edit the pull request body. Save with Ctrl-D."
+    ui_info "Review the title and the description. Save the description with Ctrl-D."
     local edited
-    edited=$(ui_gum write --width 80 --height 24 <"$body_file" </dev/tty) || true
+    edited=$(ui_gum write --width 80 --height 24 --value "$(cat "$body_file")" </dev/tty) || true
     if [ -n "$edited" ]; then
       printf '%s\n' "$edited" >"$body_file"
     fi
+  else
+    ui_info "Pull request description:"
+    cat "$body_file" >&2
+  fi
+  edited_summary=$(summary_from_body "$body_file")
+  if ! prose_is_usable "$edited_summary"; then
+    die "The summary is empty. No pull request was created."
   fi
   if { [ "$close_direct" != 1 ] || [ -n "$sub_issue" ]; } && body_closes_issue "$issue" "$body_file"; then
     die "This pull request would close #${issue}. Use Refs #${issue}. A parent with more than one module stays open."
@@ -2124,6 +2827,9 @@ cmd_create() {
   fi
 
   resolve_github || die "Could not tell which GitHub repository this pull request belongs to."
+  local draft_word=false
+  [ "$draft" -eq 1 ] && draft_word=true
+  enforce_pr_policy "$title" "$body_file" "$base_sha" "$draft_word"
   local head_ref
   head_ref=$(pr_head_ref "$branch") || die "Could not tell which branch to open against ${GH_REPO}."
   if [ "${RIVAAS_NONINTERACTIVE:-}" = 1 ]; then
@@ -2233,12 +2939,20 @@ cmd_status() {
         fi
       fi
       [ -n "$branch" ] && printf '    branch: %s\n' "$branch"
-      [ -n "$worktree" ] && printf '    worktree: %s\n' "$worktree"
+      if [ -n "$worktree" ] && [ -d "$worktree" ]; then
+        printf '    note: an older prepare left a checkout at %s. It was not removed.\n' "$worktree"
+      fi
       printf '    depends on: %s\n' "$deps"
       live=""
       commits=0
-      if [ -n "$worktree" ] && [ -d "$worktree" ]; then
-        commits=$("$GIT" -C "$worktree" rev-list --count "${base}..HEAD" 2>/dev/null || printf '0\n')
+      local branch_ref=0
+      if [ -n "$branch" ] && "$GIT" show-ref --verify --quiet "refs/heads/${branch}"; then
+        branch_ref=1
+        local tip
+        tip=${BASE_REMOTE_SHA:-${BASE_LOCAL_SHA:-}}
+        if [ -n "$tip" ]; then
+          commits=$("$GIT" rev-list --count "${tip}..${branch}" 2>/dev/null || printf '0')
+        fi
       fi
       if [ -n "$pr_url" ]; then
         printf '    pull request: %s\n' "$pr_url"
@@ -2300,9 +3014,9 @@ cmd_status() {
             *) progress="PR ${live%% *}" ;;
           esac
         fi
-      elif [ "$dep_ready" -eq 0 ] && [ -z "$worktree" ]; then
+      elif [ "$dep_ready" -eq 0 ] && [ "$branch_ref" -eq 0 ]; then
         progress="Waiting for dependencies"
-      elif [ -z "$worktree" ]; then
+      elif [ "$branch_ref" -eq 0 ]; then
         progress="Ready to prepare"
       elif [ "${commits:-0}" -eq 0 ]; then
         progress="Prepared"
@@ -2362,9 +3076,10 @@ Usage: nix run .#pr -- <command>
   create                    Open or reuse a pull request for the current branch
   status [issue-number]    Show plans, referenced commits, and dependencies
 
-prepare copies the selected module into a new worktree and leaves the
-original working tree alone. Run it again to reference commits already
-on the default branch. It does not commit, push, or release.
+prepare checks out one module branch in this directory and leaves other
+module edits in place. Run it again for the next module. It can also
+record commits that are already on the default branch. It does not
+commit, push, or release.
 Commit with: nix run .#commit
 Release with: nix run .#release
 
