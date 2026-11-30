@@ -421,28 +421,15 @@ refuse_legacy_recovery() {
   die "A previous version of this tool left ${marker}. It was not deleted or applied. Stash ${stash} was saved while leaving ${from} for ${to}. Restore it yourself with: git stash apply --index ${stash}. Remove ${marker} only after the working tree looks right. Nothing was switched, reset, or cleaned."
 }
 
-# Ignored files that a checkout would replace. Git does not always refuse those.
-ignored_switch_conflicts() {
-  local target="$1"
-  local path
-  while IFS= read -r path; do
-    [ -n "$path" ] || continue
-    if [ -e "$path" ] || [ -L "$path" ]; then
-      if "$GIT" check-ignore -q -- "$path"; then
-        printf '%s\n' "$path"
-      fi
-    fi
-  done < <("$GIT" diff --name-only HEAD "$target")
-}
-
 # Check out branch in this directory. Create it at start only when start is the
-# verified published default branch. Git decides whether local edits can travel.
-# This function does not stash, reset, clean, or drop anything.
+# verified published default branch. Git decides whether local edits can travel,
+# including ignored files (--no-overwrite-ignore). This function does not stash,
+# reset, clean, or drop anything.
 switch_to_branch() {
   local branch="$1"
   local start="${2:-}"
   refuse_legacy_recovery
-  local current elsewhere exists=0 target err conflict
+  local current elsewhere exists=0 err
   current=$("$GIT" rev-parse --abbrev-ref HEAD)
   if [ "$current" = HEAD ]; then
     die "Detached HEAD. Check out a branch first. Nothing was changed."
@@ -456,7 +443,6 @@ switch_to_branch() {
   fi
   if "$GIT" show-ref --verify --quiet "refs/heads/${branch}"; then
     exists=1
-    target=$("$GIT" rev-parse "refs/heads/${branch}")
   else
     if [ -z "$start" ] || ! "$GIT" cat-file -e "${start}^{commit}" 2>/dev/null; then
       die "Branch ${branch} does not exist and there is no published base commit to create it from."
@@ -464,19 +450,12 @@ switch_to_branch() {
     if [ "${BASE_FETCH_STATUS:-}" != ok ] || [ -z "${BASE_REMOTE_SHA:-}" ] || [ "$start" != "$BASE_REMOTE_SHA" ]; then
       die "Refusing to create ${branch} from the current checkout. New module branches start at the verified published ${BASE_BRANCH:-default} branch. Nothing was checked out."
     fi
-    target=$start
-  fi
-  conflict=$(ignored_switch_conflicts "$target")
-  if [ -n "$conflict" ]; then
-    ui_error "Checking out ${branch} would overwrite ignored files:"
-    printf '%s\n' "$conflict" >&2
-    die "Move those files aside, then retry. Nothing was switched."
   fi
   err=$(mktemp)
   if [ "$exists" -eq 1 ]; then
-    "$GIT" switch --no-guess "$branch" >"$err" 2>&1
+    "$GIT" switch --no-overwrite-ignore --no-guess "$branch" >"$err" 2>&1
   else
-    "$GIT" switch --no-track -c "$branch" "$start" >"$err" 2>&1
+    "$GIT" switch --no-overwrite-ignore --no-track -c "$branch" "$start" >"$err" 2>&1
   fi
   if [ "$?" -ne 0 ]; then
     ui_error "Could not check out ${branch}."
@@ -510,8 +489,8 @@ def normalize_issue:
             committed_at: (.prepared_at // ""),
             added_at: (.prepared_at // "")
           }])
-    | reverse | unique_by(.sha) | reverse
-    | sort_by([.committed_at, .sha]) | reverse)
+    | reverse | unique_by([.sha, (.module // "")]) | reverse
+    | sort_by([.committed_at, .sha, (.module // "")]) | reverse)
   )
   | .plans = [
       (.plans // [])[]
@@ -1886,7 +1865,17 @@ reference_commits() {
   fi
 
   local dest_module added subject abbrev committed obj
-  dest_module=$(reference_module_for "$issue")
+  # The selector runs in a subshell. Its exit status is the only signal that
+  # cancellation or an invalid plan stopped the command. Do not save after that.
+  if ! dest_module=$(reference_module_for "$issue"); then
+    exit 1
+  fi
+  [ -n "$dest_module" ] || die "No module was selected. References were not saved."
+  if ! "$JQ" -e --arg issue "$issue" --arg module "$dest_module" \
+    'any(.issues[$issue].plans[]?; .id == $module and ((.modules // []) | length) == 1)' \
+    "$(state_file)" >/dev/null; then
+    die "Module ${dest_module} is not a single-module plan for #${issue}. Nothing was saved."
+  fi
   added=$("$JQ" -n 'now | todate')
   local -a objects=()
   for sha in "${chosen[@]}"; do
@@ -1915,7 +1904,7 @@ reference_commits() {
     | .issues[\$issue].base = \$base
     | .issues[\$issue].references = (
         [(.issues[\$issue].references // [])[], \$new[]]
-        | group_by(.sha)
+        | group_by([.sha, (.module // \"\")])
         | map(reduce .[] as \$item ({};
             .sha = \$item.sha
             | .subject = (if (\$item.subject // \"\") != \"\" then \$item.subject else (.subject // \"\") end)
@@ -1925,7 +1914,7 @@ reference_commits() {
             | .added_at = (if (.added_at // \"\") != \"\" then .added_at else (\$item.added_at // \"\") end)
             | .module = (if (\$item.module // \"\") != \"\" then \$item.module else (.module // \"\") end)
           ))
-        | sort_by([.committed_at, .sha]) | reverse
+        | sort_by([.committed_at, .sha, (.module // \"\")]) | reverse
       )
     | .issues[\$issue] |= normalize_issue" \
     || die "Could not update local pull request state."

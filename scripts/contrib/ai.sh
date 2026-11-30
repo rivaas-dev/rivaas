@@ -44,10 +44,15 @@ cursor_agent_status() {
     AI_ERROR="Cursor Agent is not available. The description was not invented."
     return 1
   fi
-  local status
-  status=$("$CURSOR_AGENT" status 2>&1 || true)
-  if printf '%s\n' "$status" | grep -q "Not logged in"; then
+  local status code=0
+  status=$("$CURSOR_AGENT" status 2>&1) || code=$?
+  if printf '%s\n' "$status" | grep -qi 'not logged in'; then
     AI_ERROR="Cursor Agent is not logged in. Run: cursor-agent login"
+    return 1
+  fi
+  if [ "$code" -ne 0 ]; then
+    AI_ERROR="Cursor Agent status failed with status ${code}."
+    [ -n "$status" ] && AI_ERROR="${AI_ERROR}"$'\n'"${status}"
     return 1
   fi
   return 0
@@ -60,7 +65,7 @@ cursor_agent_ensure_login() {
   if [ "${RIVAAS_NONINTERACTIVE:-}" = 1 ]; then
     return 1
   fi
-  if ! printf '%s\n' "${AI_ERROR:-}" | grep -q "Not logged in"; then
+  if ! printf '%s\n' "${AI_ERROR:-}" | grep -qi 'not logged in'; then
     return 1
   fi
   ui_error "$AI_ERROR"
@@ -71,12 +76,12 @@ cursor_agent_ensure_login() {
   cursor_agent_status
 }
 
-# Run a redacted prompt in ask mode. Ask mode cannot write files.
-# The workspace is this repository when one is available, so Cursor uses the
-# trust decision the developer already made. A fresh temporary directory is
-# untrusted, and this helper does not pass --trust. The process cwd is still
-# a temporary directory. --force is not passed.
-# Prints the model text. Sets AI_ERROR and returns non-zero on failure.
+# Run a redacted prompt in ask mode. Ask mode does not write files.
+# The process working directory is temporary. --workspace is this repository
+# when one is available, so Cursor applies the trust decision already made for
+# that directory. That pairing is not a filesystem sandbox: the agent is not
+# confined to the temporary directory. --trust, --force, and --yolo are not
+# passed. Prints the model text. Sets AI_ERROR and returns non-zero on failure.
 cursor_agent_text() {
   local prompt_file="$1"
   local secs="${2:-$AI_TIMEOUT_SEC}"
