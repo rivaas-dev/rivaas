@@ -44,8 +44,7 @@ func FuzzContentSourceJSON(f *testing.F) {
 		err = cfg.Load(context.Background())
 		// Invalid JSON should return an error, not panic
 		if err != nil {
-			var configErr *Error
-			if !errors.As(err, &configErr) {
+			if _, ok := errors.AsType[*Error](err); !ok {
 				// Error should be wrapped in ConfigError
 				t.Logf("expected ConfigError, got %T: %v", err, err)
 			}
@@ -71,8 +70,7 @@ func FuzzContentSourceYAML(f *testing.F) {
 		// Should not panic even with invalid input
 		err = cfg.Load(context.Background())
 		if err != nil {
-			var configErr *Error
-			if !errors.As(err, &configErr) {
+			if _, ok := errors.AsType[*Error](err); !ok {
 				t.Logf("expected ConfigError, got %T: %v", err, err)
 			}
 		}
@@ -96,8 +94,7 @@ func FuzzContentSourceTOML(f *testing.F) {
 		// Should not panic even with invalid input
 		err = cfg.Load(context.Background())
 		if err != nil {
-			var configErr *Error
-			if !errors.As(err, &configErr) {
+			if _, ok := errors.AsType[*Error](err); !ok {
 				t.Logf("expected ConfigError, got %T: %v", err, err)
 			}
 		}
