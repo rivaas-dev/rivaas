@@ -392,13 +392,13 @@ func TestRecovery_WithPrettyStack(t *testing.T) {
 	}{
 		{
 			name:          "WithPrettyStack true triggers colorized stack path",
-			prettyStack:   ptrBool(true),
+			prettyStack:   new(true),
 			wantCompact:   false,
 			wantStatus500: true,
 		},
 		{
 			name:          "WithPrettyStack false triggers compact log",
-			prettyStack:   ptrBool(false),
+			prettyStack:   new(false),
 			wantCompact:   true,
 			wantStatus500: true,
 		},
@@ -436,8 +436,6 @@ func TestRecovery_WithPrettyStack(t *testing.T) {
 		})
 	}
 }
-
-func ptrBool(b bool) *bool { return &b }
 
 //nolint:paralleltest // Triggers colorized stack path for coverage
 func TestRecovery_PrettyPrintedStackPath(t *testing.T) {
