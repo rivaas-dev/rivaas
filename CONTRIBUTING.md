@@ -60,7 +60,7 @@ Nix is the recommended way to get the same tools CI uses. From the repository ro
 nix develop
 ```
 
-The development shell provides Go 1.27, `golangci-lint`, `git`, `gh`, `gum`, and `jq`. Cursor is optional. The commit helper can ask Cursor Agent for a message. You can type the message yourself.
+The development shell provides Go 1.27, `golangci-lint`, `git`, `gh`, `gum`, and `jq`. Prepare asks Cursor Agent for each module's short description, and that step stops when Agent is missing or its text cannot be used. The commit helper can also ask Agent for a message, and you can type that message yourself.
 
 These commands are the helpers. They are not required:
 
@@ -86,7 +86,11 @@ nix run .#pr -- prepare 123
 
 The command reads the issue, looks at your branch and working tree, and lists modules with uncommitted changes. Pick every module that belongs to this issue. Each selected module becomes its own branch and its own pull request. There is no grouped pull request.
 
-It then asks which of those changes need new code that is not released yet. Answer from the work you actually did. A `require` line in `go.mod` is only a hint. You also write a short description for each module. That description is used for the sub-issue, the branch name, and the pull request title.
+It then asks which of those changes need new code that is not released yet. Answer from the work you actually did. A `require` line in `go.mod` is only a hint.
+
+Cursor Agent then writes a short description for each selected module. It reads that module's uncommitted changes: staged edits, unstaged edits, new files, deletions, and renames. The parent issue is extra context, and the description has to match the diff. You can edit the line before you continue. Prepare uses the line you confirm for the sub-issue title, the branch name, and later the pull request title.
+
+Prepare stops when Agent is unavailable, when Agent fails, or when the description is empty or not valid. No branch, sub-issue, or plan is created in that case. Sign in with `cursor-agent login` when Agent asks, then run prepare again.
 
 For each module that can move now, prepare checks out that module's branch in this same directory. It does not create another checkout. Edits in other modules stay in the working tree, including staged parts of those files. Nothing is committed, pushed, or tagged.
 
