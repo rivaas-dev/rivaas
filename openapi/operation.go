@@ -396,8 +396,7 @@ func isZeroValue(v any) bool {
 	case reflect.Pointer, reflect.Interface, reflect.Slice, reflect.Map, reflect.Chan, reflect.Func:
 		return rv.IsNil()
 	case reflect.Struct:
-		for i := range rv.NumField() {
-			field := rv.Field(i)
+		for _, field := range rv.Fields() {
 			if !field.CanInterface() {
 				continue
 			}

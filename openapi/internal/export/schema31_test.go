@@ -212,8 +212,8 @@ func TestSchema31(t *testing.T) {
 			name: "object with min/max properties",
 			input: &model.Schema{
 				Kind:          model.KindObject,
-				MinProperties: intPtr(1),
-				MaxProperties: intPtr(10),
+				MinProperties: new(1),
+				MaxProperties: new(10),
 			},
 			validate: func(t *testing.T, result *SchemaV31, warns diag.Warnings) {
 				t.Helper()
@@ -228,8 +228,8 @@ func TestSchema31(t *testing.T) {
 			name: "array schema",
 			input: &model.Schema{
 				Kind:     model.KindArray,
-				MinItems: intPtr(1),
-				MaxItems: intPtr(10),
+				MinItems: new(1),
+				MaxItems: new(10),
 				Items: &model.Schema{
 					Kind: model.KindString,
 				},
@@ -275,7 +275,7 @@ func TestSchema31(t *testing.T) {
 			input: &model.Schema{
 				Kind: model.KindObject,
 				Additional: &model.Additional{
-					Allow: boolPtr(false),
+					Allow: new(false),
 				},
 			},
 			validate: func(t *testing.T, result *SchemaV31, warns diag.Warnings) {

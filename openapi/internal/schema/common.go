@@ -36,9 +36,7 @@ func walkFields(t reflect.Type, fn func(reflect.StructField)) {
 		t = t.Elem()
 	}
 
-	for i := range t.NumField() {
-		f := t.Field(i)
-
+	for f := range t.Fields() {
 		if f.Anonymous {
 			walkFields(f.Type, fn)
 			continue

@@ -114,8 +114,8 @@ func TestSchema30(t *testing.T) {
 			name: "array schema",
 			input: &model.Schema{
 				Kind:     model.KindArray,
-				MinItems: intPtr(1),
-				MaxItems: intPtr(10),
+				MinItems: new(1),
+				MaxItems: new(10),
 				Items: &model.Schema{
 					Kind: model.KindString,
 				},
@@ -249,7 +249,7 @@ func TestSchema30(t *testing.T) {
 			input: &model.Schema{
 				Kind: model.KindObject,
 				Additional: &model.Additional{
-					Allow: boolPtr(false),
+					Allow: new(false),
 				},
 			},
 			validate: func(t *testing.T, result *SchemaV30, warns diag.Warnings) {
@@ -447,13 +447,4 @@ func TestKindToString(t *testing.T) {
 			assert.Equal(t, tt.want, got)
 		})
 	}
-}
-
-// Helper functions
-func intPtr(i int) *int {
-	return &i
-}
-
-func boolPtr(b bool) *bool {
-	return &b
 }
