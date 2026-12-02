@@ -19,9 +19,6 @@ import (
 	"fmt"
 	"net/http"
 
-	"golang.org/x/net/http2"
-	"golang.org/x/net/http2/h2c"
-
 	"rivaas.dev/router/compiler"
 )
 
@@ -444,13 +441,6 @@ func (r *Router) serveCompiledRouteWithParams(w http.ResponseWriter, req *http.R
 //	r := router.MustNew(router.WithH2C(true))
 //	r.Serve(":8080")
 func (r *Router) Serve(addr string) error {
-	h := http.Handler(r)
-
-	if r.enableH2C {
-		h = h2c.NewHandler(h, &http2.Server{})
-		r.emit(DiagH2CEnabled, "H2C enabled; use only in dev or behind a trusted LB", nil)
-	}
-
 	timeouts := r.serverTimeouts
 	if timeouts == nil {
 		timeouts = defaultServerTimeouts()
@@ -458,11 +448,20 @@ func (r *Router) Serve(addr string) error {
 
 	srv := &http.Server{
 		Addr:              addr,
-		Handler:           h,
+		Handler:           r,
 		ReadHeaderTimeout: timeouts.readHeader,
 		ReadTimeout:       timeouts.read,
 		WriteTimeout:      timeouts.write,
 		IdleTimeout:       timeouts.idle,
+	}
+	if r.enableH2C {
+		// The zero Protocols value accepts nothing, so HTTP/1 has to be set
+		// explicitly to keep the previous h2c behavior (HTTP/1 and h2c).
+		protocols := new(http.Protocols)
+		protocols.SetHTTP1(true)
+		protocols.SetUnencryptedHTTP2(true)
+		srv.Protocols = protocols
+		r.emit(DiagH2CEnabled, "H2C enabled; use only in dev or behind a trusted LB", nil)
 	}
 
 	// Store server reference for Shutdown

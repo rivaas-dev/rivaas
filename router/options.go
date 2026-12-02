@@ -73,8 +73,6 @@ func WithDiagnostics(handler DiagnosticHandler) Option {
 //   - Behind Envoy/Caddy: LB speaks h2c to app (configure LB accordingly)
 //   - Behind Nginx: Typically uses HTTP/1.1 upstream (h2c not needed)
 //
-// Requires: golang.org/x/net/http2/h2c
-//
 // Example:
 //
 //	r := router.MustNew(router.WithH2C(true))
