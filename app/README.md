@@ -23,6 +23,12 @@ A batteries-included web framework built on the Rivaas router with integrated ob
 - **Graceful Shutdown** – Proper server shutdown with configurable timeouts
 - **Environment-Aware** - Development and production modes with appropriate defaults
 
+## Error responses
+
+`Fail` and the status helpers log the original error. By default, a 5xx response uses the standard HTTP status message and does not include the original error text, code, or details. A 4xx response keeps that information.
+
+`WithExposeInternalErrors(true)` sends the original 5xx error to the client. The default is off in every environment. `WithErrorStatusResolver` maps errors to statuses for `Fail`. `FailStatus` and helpers such as `InternalError` use the status you pass and do not call the resolver.
+
 ## Installation
 
 ```bash

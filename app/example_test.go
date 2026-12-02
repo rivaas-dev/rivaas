@@ -18,17 +18,21 @@ package app_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 
 	"go.opentelemetry.io/otel/attribute"
 
 	"rivaas.dev/app"
 	"rivaas.dev/metrics"
 	"rivaas.dev/tracing"
+
+	riverrors "rivaas.dev/errors"
 )
 
 // Example demonstrates basic app usage.
@@ -582,4 +586,59 @@ func ExampleContext_AddCounter() {
 	//nolint:errcheck // example cleanup
 	resp.Body.Close()
 	// Output: Status: 200
+}
+
+// ExampleWithErrorStatusResolver maps a sentinel error to 404 without changing the formatter.
+func ExampleWithErrorStatusResolver() {
+	errNotFound := errors.New("user not found")
+	a := app.MustNew(
+		app.WithErrorStatusResolver(riverrors.StatusResolverFunc(func(err error) int {
+			if errors.Is(err, errNotFound) {
+				return http.StatusNotFound
+			}
+			return riverrors.DefaultStatusResolver{}.Resolve(err)
+		})),
+	)
+	a.GET("/users", func(c *app.Context) {
+		c.Fail(errNotFound)
+	})
+
+	rec := httptest.NewRecorder()
+	a.Router().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/users", nil))
+	var body map[string]any
+	if err := json.NewDecoder(rec.Body).Decode(&body); err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(rec.Code)
+	fmt.Println(body["title"])
+	fmt.Println(body["detail"])
+	// Output:
+	// 404
+	// Not Found
+	// user not found
+}
+
+// ExampleWithExposeInternalErrors shows that 5xx details stay hidden unless exposure is enabled.
+func ExampleWithExposeInternalErrors() {
+	secret := errors.New("database authentication failed")
+	hidden := app.MustNew()
+	hidden.GET("/internal", func(c *app.Context) {
+		c.InternalError(secret)
+	})
+	exposed := app.MustNew(app.WithExposeInternalErrors(true))
+	exposed.GET("/internal", func(c *app.Context) {
+		c.InternalError(secret)
+	})
+
+	for _, a := range []*app.App{hidden, exposed} {
+		rec := httptest.NewRecorder()
+		a.Router().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/internal", nil))
+		fmt.Println(rec.Code)
+		fmt.Println(strings.Contains(rec.Body.String(), secret.Error()))
+	}
+	// Output:
+	// 500
+	// false
+	// 500
+	// true
 }

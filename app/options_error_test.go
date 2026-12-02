@@ -20,7 +20,6 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -52,7 +51,8 @@ func TestWithErrorFormatterFor_SingleFormatter(t *testing.T) {
 	require.True(t, ok, "Response must be *httptest.ResponseRecorder")
 	assert.Equal(t, http.StatusInternalServerError, rec.Code)
 	ct := rec.Header().Get("Content-Type")
-	assert.Contains(t, ct, "application/json")
+	assert.Contains(t, ct, "application/problem+json")
+	assert.NotContains(t, rec.Body.String(), "test error")
 }
 
 func TestWithErrorFormatterFor_ContentNegotiation_Accumulates(t *testing.T) {
@@ -80,7 +80,8 @@ func TestWithErrorFormatterFor_ContentNegotiation_Accumulates(t *testing.T) {
 	c.Fail(errors.New("test"))
 	assert.True(t, c.IsAborted())
 	ct := rec.Header().Get("Content-Type")
-	assert.True(t, strings.Contains(ct, "application/json") || strings.Contains(ct, "application/problem+json"), "Content-Type should be JSON or problem+json, got %q", ct)
+	assert.Contains(t, ct, "application/json")
+	assert.NotContains(t, ct, "application/problem+json")
 }
 
 func TestWithErrorFormatterFor_SingleThenContentNegotiated_ValidationFails(t *testing.T) {
@@ -130,4 +131,28 @@ func TestWithErrorFormatterFor_InvalidOptions_ValidationFails(t *testing.T) {
 		}
 	}
 	assert.True(t, found, "expected errors field in validation result")
+}
+
+func TestWithErrorStatusResolver_NilRejected(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		resolver riverrors.StatusResolver
+	}{
+		{name: "nil interface", resolver: nil},
+		{name: "nil function", resolver: riverrors.StatusResolverFunc(nil)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := New(
+				WithServiceName("test"),
+				WithServiceVersion("1.0.0"),
+				WithErrorStatusResolver(tt.resolver),
+			)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "error status resolver cannot be nil")
+		})
+	}
 }

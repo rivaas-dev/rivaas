@@ -284,6 +284,17 @@ type errorsConfig struct {
 	// Multi-formatter mode with content negotiation
 	formatters    map[string]errors.Formatter
 	defaultFormat string
+
+	// statusResolver maps errors to HTTP statuses for Fail.
+	// Nil means the default resolver. New rejects an explicit nil resolver.
+	statusResolver errors.StatusResolver
+
+	// exposeInternalErrors passes the original error to the formatter for 5xx
+	// responses. The default is false in every environment.
+	exposeInternalErrors bool
+
+	// resolverErr is set when WithErrorStatusResolver receives a nil resolver.
+	resolverErr error
 }
 
 // routerConfig holds router configuration options.
@@ -369,6 +380,9 @@ func (c *config) validate() error {
 	if c.errors != nil && c.errors.modeErr != nil {
 		errs.Add(newInvalidValueError("errors", nil, c.errors.modeErr.Error()))
 	}
+	if c.errors != nil && c.errors.resolverErr != nil {
+		errs.Add(newInvalidValueError("errors", nil, c.errors.resolverErr.Error()))
+	}
 
 	// Validate observability configuration
 	if c.observability != nil && len(c.observability.validationErrors) > 0 {
@@ -447,7 +461,8 @@ func defaultConfig() *config {
 			functions: []HandlerFunc{},
 		},
 		errors: &errorsConfig{
-			formatter: errors.MustNew(), // Default to RFC 9457 with empty base URL
+			formatter:      errors.MustNew(), // Default to RFC 9457 with empty base URL
+			statusResolver: errors.DefaultStatusResolver{},
 		},
 	}
 }
