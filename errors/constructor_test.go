@@ -34,12 +34,17 @@ func TestNew_Default(t *testing.T) {
 
 	// Default is RFC9457 with empty base URL
 	req := httptest.NewRequest(http.MethodGet, "/test", nil)
-	resp := f.Format(req, &testError{message: "test"})
-	assert.Equal(t, http.StatusInternalServerError, resp.Status)
+	errValue := &testError{message: "test"}
+	status := DefaultStatusResolver{}.Resolve(errValue)
+	resp := f.Format(req, status, errValue)
+	assert.Equal(t, http.StatusInternalServerError, status)
 	assert.Equal(t, "application/problem+json; charset=utf-8", resp.ContentType)
+	body, ok := resp.Body.(ProblemDetail)
+	require.True(t, ok)
+	assert.Equal(t, status, body.Status)
 
-	_, ok := f.(*RFC9457)
-	assert.True(t, ok, "default formatter should be *RFC9457")
+	_, isRFC := f.(*RFC9457)
+	assert.True(t, isRFC, "default formatter should be *RFC9457")
 }
 
 func TestNew_WithRFC9457(t *testing.T) {
@@ -62,7 +67,7 @@ func TestNew_WithJSONAPI(t *testing.T) {
 	require.NotNil(t, f)
 
 	req := httptest.NewRequest(http.MethodGet, "/test", nil)
-	resp := f.Format(req, &testError{message: "test"})
+	resp := f.Format(req, http.StatusBadRequest, &testError{message: "test"})
 	assert.Equal(t, "application/vnd.api+json; charset=utf-8", resp.ContentType)
 
 	_, ok := f.(*JSONAPI)
@@ -77,7 +82,7 @@ func TestNew_WithSimple(t *testing.T) {
 	require.NotNil(t, f)
 
 	req := httptest.NewRequest(http.MethodGet, "/test", nil)
-	resp := f.Format(req, &testError{message: "test"})
+	resp := f.Format(req, http.StatusBadRequest, &testError{message: "test"})
 	assert.Equal(t, "application/json; charset=utf-8", resp.ContentType)
 
 	_, ok := f.(*Simple)
