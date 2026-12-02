@@ -742,8 +742,7 @@ func TestNewValidationConfig_Defaults(t *testing.T) {
 			checkErr: func(t *testing.T, err error) {
 				t.Helper()
 				require.Error(t, err)
-				var verr *Error
-				if errors.As(err, &verr) {
+				if verr, ok := errors.AsType[*Error](err); ok {
 					if len(verr.Fields) > 1 && !verr.Truncated {
 						t.Error("should respect maxErrors")
 					}

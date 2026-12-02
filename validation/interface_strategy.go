@@ -55,8 +55,7 @@ func (v *Engine) coerceToValidationErrors(err error, cfg *config) error {
 	}
 
 	// Already an Error
-	var verrs *Error
-	if errors.As(err, &verrs) {
+	if verrs, ok := errors.AsType[*Error](err); ok {
 		if cfg.maxErrors > 0 && len(verrs.Fields) > cfg.maxErrors {
 			verrs.Fields = verrs.Fields[:cfg.maxErrors]
 			verrs.Truncated = true
@@ -67,8 +66,7 @@ func (v *Engine) coerceToValidationErrors(err error, cfg *config) error {
 	}
 
 	// Already a FieldError
-	var fe FieldError
-	if errors.As(err, &fe) {
+	if fe, ok := errors.AsType[FieldError](err); ok {
 		return &Error{Fields: []FieldError{fe}}
 	}
 

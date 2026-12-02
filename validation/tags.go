@@ -54,8 +54,7 @@ func (v *Engine) validateWithTags(val any, cfg *config) error {
 		return nil
 	}
 
-	var validationErrs validator.ValidationErrors
-	if errors.As(err, &validationErrs) {
+	if validationErrs, ok := errors.AsType[validator.ValidationErrors](err); ok {
 		return v.formatTagErrors(validationErrs, val, cfg)
 	}
 
@@ -101,8 +100,7 @@ func (v *Engine) validatePartialLeafsOnly(val any, cfg *config) error {
 
 		// Validate this single field
 		if err := v.tagValidator.Var(fieldVal.Interface(), validateTag); err != nil {
-			var verrs validator.ValidationErrors
-			if errors.As(err, &verrs) {
+			if verrs, isTagErr := errors.AsType[validator.ValidationErrors](err); isTagErr {
 				// Format with a proper path context
 				for _, e := range verrs {
 					code := "tag." + e.Tag()

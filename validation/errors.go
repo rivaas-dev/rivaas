@@ -168,14 +168,12 @@ func (v *Error) AddError(err error) {
 		return
 	}
 
-	var fe FieldError
-	if errors.As(err, &fe) {
+	if fe, ok := errors.AsType[FieldError](err); ok {
 		v.Fields = append(v.Fields, fe)
 		return
 	}
 
-	var vePtr *Error
-	if errors.As(err, &vePtr) {
+	if vePtr, ok := errors.AsType[*Error](err); ok {
 		v.Fields = append(v.Fields, vePtr.Fields...)
 		if vePtr.Truncated {
 			v.Truncated = true
@@ -184,8 +182,7 @@ func (v *Error) AddError(err error) {
 		return
 	}
 
-	var veVal Error
-	if errors.As(err, &veVal) {
+	if veVal, ok := errors.AsType[Error](err); ok {
 		v.Fields = append(v.Fields, veVal.Fields...)
 		if veVal.Truncated {
 			v.Truncated = true

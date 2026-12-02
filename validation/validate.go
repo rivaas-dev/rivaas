@@ -230,8 +230,7 @@ func (v *Engine) isApplicable(ctx context.Context, val any, strategy Strategy, c
 		}
 		// Check if struct has any validation tags
 		rt := rv.Type()
-		for i := range rt.NumField() {
-			field := rt.Field(i)
+		for field := range rt.Fields() {
 			if field.Tag.Get("validate") != "" {
 				return true
 			}

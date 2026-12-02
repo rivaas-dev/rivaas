@@ -34,8 +34,7 @@ func ExampleValidate() {
 	user := User{Email: "invalid", Age: 15}
 	err := validation.Validate(context.Background(), &user)
 	if err != nil {
-		var verr *validation.Error
-		if errors.As(err, &verr) {
+		if verr, ok := errors.AsType[*validation.Error](err); ok {
 			for _, fieldErr := range verr.Fields {
 				if _, err = fmt.Printf("%s: %s\n", fieldErr.Path, fieldErr.Message); err != nil {
 					panic(err)
@@ -147,8 +146,7 @@ func ExampleEngine_Validate() {
 	user := User{Email: "invalid-email"}
 	err := engine.Validate(context.Background(), &user)
 	if err != nil {
-		var verr *validation.Error
-		if errors.As(err, &verr) {
+		if verr, ok := errors.AsType[*validation.Error](err); ok {
 			if _, printErr := fmt.Printf("Found %d error(s)\n", len(verr.Fields)); printErr != nil {
 				panic(printErr)
 			}
@@ -184,8 +182,7 @@ func ExampleValidate_withOptions() {
 		validation.WithMaxErrors(5),
 	)
 	if err != nil {
-		var verr *validation.Error
-		if errors.As(err, &verr) {
+		if verr, ok := errors.AsType[*validation.Error](err); ok {
 			for _, fieldErr := range verr.Fields {
 				if _, printErr := fmt.Printf("%s: %s (value: %v)\n",
 					fieldErr.Path,

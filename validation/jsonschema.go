@@ -97,8 +97,7 @@ func (v *Engine) validateWithSchema(ctx context.Context, val any, cfg *config) e
 
 	// Validate
 	if validateErr := schema.Validate(data); validateErr != nil {
-		var verr *jsonschema.ValidationError
-		if errors.As(validateErr, &verr) {
+		if verr, ok := errors.AsType[*jsonschema.ValidationError](validateErr); ok {
 			return formatSchemaErrors(verr, cfg)
 		}
 
