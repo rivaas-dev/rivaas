@@ -27,29 +27,24 @@ import (
 	stderrors "errors"
 )
 
-// ExampleRFC9457 demonstrates how to use the RFC9457 formatter.
-func ExampleRFC9457() {
-	// Create a formatter with a base URL for problem types
-	formatter := errors.MustNew(errors.WithRFC9457("https://api.example.com/problems"))
-
-	// Create a test error
-	err := stderrors.New("validation failed")
-
-	// Create a request
-	req := httptest.NewRequest(http.MethodPost, "/api/users", nil)
-
-	// Format the error
-	response := formatter.Format(req, err)
-
-	// Write the response
+func writeExample(status int, response errors.Response) {
 	w := httptest.NewRecorder()
-	w.WriteHeader(response.Status)
 	w.Header().Set("Content-Type", response.ContentType)
+	w.WriteHeader(status)
 	//nolint:errcheck // Example test writes to recorder; encoding cannot fail
 	json.NewEncoder(w).Encode(response.Body)
-
-	fmt.Printf("Status: %d\n", response.Status)
+	fmt.Printf("Status: %d\n", status)
 	fmt.Printf("Content-Type: %s\n", response.ContentType)
+}
+
+// ExampleRFC9457 demonstrates how to use the RFC9457 formatter.
+func ExampleRFC9457() {
+	formatter := errors.MustNew(errors.WithRFC9457("https://api.example.com/problems"))
+	err := stderrors.New("validation failed")
+	req := httptest.NewRequest(http.MethodPost, "/api/users", nil)
+	status := errors.DefaultStatusResolver{}.Resolve(err)
+	response := formatter.Format(req, status, err)
+	writeExample(status, response)
 	// Output:
 	// Status: 500
 	// Content-Type: application/problem+json; charset=utf-8
@@ -57,27 +52,12 @@ func ExampleRFC9457() {
 
 // ExampleJSONAPI demonstrates how to use the JSONAPI formatter.
 func ExampleJSONAPI() {
-	// Create a formatter
 	formatter := errors.MustNew(errors.WithJSONAPI())
-
-	// Create a test error
 	err := stderrors.New("resource not found")
-
-	// Create a request
 	req := httptest.NewRequest(http.MethodGet, "/api/users/123", nil)
-
-	// Format the error
-	response := formatter.Format(req, err)
-
-	// Write the response
-	w := httptest.NewRecorder()
-	w.WriteHeader(response.Status)
-	w.Header().Set("Content-Type", response.ContentType)
-	//nolint:errcheck // Example test writes to recorder; encoding cannot fail
-	json.NewEncoder(w).Encode(response.Body)
-
-	fmt.Printf("Status: %d\n", response.Status)
-	fmt.Printf("Content-Type: %s\n", response.ContentType)
+	status := errors.DefaultStatusResolver{}.Resolve(err)
+	response := formatter.Format(req, status, err)
+	writeExample(status, response)
 	// Output:
 	// Status: 500
 	// Content-Type: application/vnd.api+json; charset=utf-8
@@ -85,27 +65,12 @@ func ExampleJSONAPI() {
 
 // ExampleSimple demonstrates how to use the Simple formatter.
 func ExampleSimple() {
-	// Create a formatter
 	formatter := errors.MustNew(errors.WithSimple())
-
-	// Create a test error
 	err := stderrors.New("internal server error")
-
-	// Create a request
 	req := httptest.NewRequest(http.MethodGet, "/api/health", nil)
-
-	// Format the error
-	response := formatter.Format(req, err)
-
-	// Write the response
-	w := httptest.NewRecorder()
-	w.WriteHeader(response.Status)
-	w.Header().Set("Content-Type", response.ContentType)
-	//nolint:errcheck // Example test writes to recorder; encoding cannot fail
-	json.NewEncoder(w).Encode(response.Body)
-
-	fmt.Printf("Status: %d\n", response.Status)
-	fmt.Printf("Content-Type: %s\n", response.ContentType)
+	status := errors.DefaultStatusResolver{}.Resolve(err)
+	response := formatter.Format(req, status, err)
+	writeExample(status, response)
 	// Output:
 	// Status: 500
 	// Content-Type: application/json; charset=utf-8
@@ -113,7 +78,6 @@ func ExampleSimple() {
 
 // ExampleRFC9457_customErrorID demonstrates custom error ID generation.
 func ExampleRFC9457_customErrorID() {
-	// Create a formatter with custom error ID generator
 	formatter := errors.MustNew(
 		errors.WithRFC9457("https://api.example.com/problems"),
 		errors.WithProblemErrorIDGenerator(func() string {
@@ -123,7 +87,8 @@ func ExampleRFC9457_customErrorID() {
 
 	err := stderrors.New("test error")
 	req := httptest.NewRequest(http.MethodGet, "/test", nil)
-	response := formatter.Format(req, err)
+	status := errors.DefaultStatusResolver{}.Resolve(err)
+	response := formatter.Format(req, status, err)
 
 	//nolint:forcetypeassert,errcheck // Safe: example test, formatter always returns ProblemDetail; encoding cannot fail
 	body := response.Body.(errors.ProblemDetail)
@@ -134,7 +99,6 @@ func ExampleRFC9457_customErrorID() {
 
 // ExampleRFC9457_disableErrorID demonstrates disabling error ID generation.
 func ExampleRFC9457_disableErrorID() {
-	// Create a formatter with error ID disabled
 	formatter := errors.MustNew(
 		errors.WithRFC9457("https://api.example.com/problems"),
 		errors.WithDisableProblemErrorID(),
@@ -142,7 +106,8 @@ func ExampleRFC9457_disableErrorID() {
 
 	err := stderrors.New("test error")
 	req := httptest.NewRequest(http.MethodGet, "/test", nil)
-	response := formatter.Format(req, err)
+	status := errors.DefaultStatusResolver{}.Resolve(err)
+	response := formatter.Format(req, status, err)
 
 	//nolint:forcetypeassert,errcheck // Safe: example test, formatter always returns ProblemDetail; encoding cannot fail
 	body := response.Body.(errors.ProblemDetail)
@@ -151,4 +116,29 @@ func ExampleRFC9457_disableErrorID() {
 	}
 	// Output:
 	// Error ID is disabled
+}
+
+// ExampleDefaultStatusResolver resolves a status from an error that declares one.
+func ExampleDefaultStatusResolver() {
+	err := errors.WithStatus(stderrors.New("user missing"), http.StatusNotFound)
+	status := errors.DefaultStatusResolver{}.Resolve(err)
+	fmt.Println(status)
+	// Output:
+	// 404
+}
+
+// ExampleStatusResolverFunc maps a domain sentinel and delegates the rest.
+func ExampleStatusResolverFunc() {
+	errNotFound := stderrors.New("user not found")
+	resolver := errors.StatusResolverFunc(func(err error) int {
+		if stderrors.Is(err, errNotFound) {
+			return http.StatusNotFound
+		}
+		return errors.DefaultStatusResolver{}.Resolve(err)
+	})
+	fmt.Println(resolver.Resolve(errNotFound))
+	fmt.Println(resolver.Resolve(stderrors.New("database timeout")))
+	// Output:
+	// 404
+	// 500
 }

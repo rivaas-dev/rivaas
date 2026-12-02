@@ -23,38 +23,40 @@ import (
 // It produces responses with Content-Type "application/json".
 // Format: {"error": "message", "details": {...}, "code": "..."}
 //
+// The caller supplies the HTTP status. Format does not read a status from the error.
+//
 // Example:
 //
 //	formatter := errors.MustNew(errors.WithSimple())
-//	response := formatter.Format(req, err)
+//	status := errors.DefaultStatusResolver{}.Resolve(err)
+//	response := formatter.Format(req, status, err)
 //	w.Header().Set("Content-Type", response.ContentType)
-//	w.WriteHeader(response.Status)
+//	w.WriteHeader(status)
 //	json.NewEncoder(w).Encode(response.Body)
-type Simple struct {
-	// StatusResolver determines HTTP status from error.
-	// If nil, uses ErrorType interface or defaults to 500.
-	StatusResolver func(err error) int
-}
+type Simple struct{}
 
 // Format converts an error into a simple JSON response.
 // If the error implements ErrorDetails or ErrorCode interfaces, those are included in the response.
 //
+// status is accepted so Simple matches [Formatter]. The simple body does not
+// include a status field. err must be non-nil.
+//
 // Example:
 //
 //	formatter := errors.MustNew(errors.WithSimple())
-//	response := formatter.Format(req, err)
+//	status := errors.DefaultStatusResolver{}.Resolve(err)
+//	response := formatter.Format(req, status, err)
 //	w.Header().Set("Content-Type", response.ContentType)
-//	w.WriteHeader(response.Status)
+//	w.WriteHeader(status)
 //	json.NewEncoder(w).Encode(response.Body)
 //
 // Parameters:
 //   - req: HTTP request (currently unused, reserved for future use)
-//   - err: Error to format
+//   - status: HTTP status chosen by the caller
+//   - err: Error to format. Must be non-nil.
 //
 // Returns a Response with simple JSON formatted error.
-func (f *Simple) Format(req *http.Request, err error) Response {
-	status := f.determineStatus(err)
-
+func (f *Simple) Format(req *http.Request, status int, err error) Response {
 	body := map[string]any{
 		"error": err.Error(),
 	}
@@ -72,28 +74,7 @@ func (f *Simple) Format(req *http.Request, err error) Response {
 	}
 
 	return Response{
-		Status:      status,
 		ContentType: "application/json; charset=utf-8",
 		Body:        body,
 	}
-}
-
-// determineStatus determines the HTTP status code for an error.
-// It checks StatusResolver first, then ErrorType interface, then defaults to 500.
-//
-// Parameters:
-//   - err: Error to determine status for
-//
-// Returns the HTTP status code.
-func (f *Simple) determineStatus(err error) int {
-	if f.StatusResolver != nil {
-		return f.StatusResolver(err)
-	}
-
-	var typed ErrorType
-	if errors.As(err, &typed) {
-		return typed.HTTPStatus()
-	}
-
-	return http.StatusInternalServerError
 }
