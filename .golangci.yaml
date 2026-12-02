@@ -186,8 +186,11 @@ formatters:
     gofumpt:
       # Module path for determining local imports
       module-path: rivaas.dev
-      # Enable additional formatting rules beyond gofmt
-      extra-rules: true
+      # Extra formatting rules. extra-rules enabled all of these.
+      extra:
+        group-params: true
+        clothe-returns: true
+        balance-calls: true
 
     gci:
       # Import section order
