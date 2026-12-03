@@ -95,7 +95,7 @@ One selected module and ten selected modules use this same command. Each selecte
 
 `nix run .#commit` is still the tool for a commit you make yourself. It commits with `git commit --only`, so staged files from another module stay staged. `create` uses the same rule for the commits it makes. A file that has both staged and unstaged edits in a selected module is committed as the current file contents.
 
-Cancel before the confirmation and nothing is branched, committed, or pushed. If the command stops after the branch exists, run it again. It keeps commits that match the reviewed messages, continues with the remaining modules, and does not open a second pull request when one already exists. It does not amend, squash, or force-push.
+Cancel before the confirmation and nothing is branched, committed, or pushed. If the command stops after the branch exists, run it again. It keeps a commit only when that commit's contents match the reviewed changes, continues with the remaining modules, and does not open a second pull request when one already exists. A mismatch stops the command and leaves the commit in place. It does not amend, squash, or force-push. Selected diffs and prompts stay in a private temporary directory that is removed when the command exits. A kill that cannot be caught, or a crash, can leave that directory behind.
 
 Check the saved progress with:
 
@@ -230,7 +230,7 @@ The sections are:
   > Resolve the HTTP status before calling `Format(req, status, err)`.
   ```
 
-  Several instructions are bullets inside that same alert. Name the API in each instruction. Do not add an empty alert, and do not put the alert inside a bullet. A module gets at most one alert, and only after its bullets. A module with no break needs no heading. If nothing breaks, write `None.` and nothing else in that section.
+  Several instructions are bullets inside that same alert. Name the API in each instruction. Do not add an empty alert, and do not put the alert inside a bullet. A module gets at most one alert, and only after its bullets. Do not add another break after that alert. A module with no break needs no heading. If nothing breaks, write `None.` and nothing else in that section.
 - **Dependencies.** `None` unless this pull request waits on another pull request. A module tag is not required here.
 - **Testing.** What was run, and what happened. If nothing was run, write `Tests were not run.` Do not check the tests item unless the tests were run.
 - **Checklist.** Check an item only when it is true.
@@ -289,7 +289,7 @@ PR Policy fails the check when:
 - **Related Issue** has no issue number and is not `No related issue (maintenance).`
 - **Modules** does not match the changed files
 - **Breaking Changes** is empty, mixes `None.` with a break or a migration alert, or leaves a multi-module change ungrouped
-- a migration alert is empty, nested, repeated for one module, or placed before that module's bullets
+- a migration alert is empty, nested, repeated for one module, placed before that module's bullets, or followed by another breaking-change bullet for the same module
 - a commit changes more than one module
 
 `nix run .#pr -- create` runs these body and file checks before it creates a branch. The commit check runs after the commits exist and before the push.

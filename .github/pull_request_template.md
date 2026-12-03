@@ -75,6 +75,7 @@ Do not turn that uncertainty into None.
 When this pull request changes more than one module, put every bullet
 under that module's heading. A module with no break needs no heading.
 Use at most one migration alert, after that module's bullets.
+Do not add another breaking-change bullet after that alert.
 -->
 
 ## Dependencies

@@ -54,6 +54,50 @@ die() {
   exit 1
 }
 
+# One private directory per invocation. Diffs, prompts, and fingerprints go
+# here. The exit trap removes it. SIGKILL and a crash do not run that trap.
+WORK_TMP=""
+
+begin_work_tmp() {
+  [ -n "${WORK_TMP:-}" ] && [ -d "$WORK_TMP" ] && return 0
+  local parent="${TMPDIR:-/tmp}"
+  case "$parent" in
+    /*) ;;
+    *) parent="/tmp" ;;
+  esac
+  WORK_TMP=$(mktemp -d "${parent}/rivaas-pr.XXXXXX") || die "Could not create a temporary directory."
+  chmod 700 -- "$WORK_TMP" || die "Could not restrict the temporary directory."
+  export TMPDIR="$WORK_TMP"
+}
+
+cleanup_work_tmp() {
+  local dir="${WORK_TMP:-}"
+  WORK_TMP=""
+  [ -n "$dir" ] || return 0
+  case "$dir" in
+    */rivaas-pr.*) ;;
+    *) return 0 ;;
+  esac
+  case "$dir" in
+    /|/tmp|/var/tmp) return 0 ;;
+  esac
+  [ -d "$dir" ] && [ ! -L "$dir" ] || return 0
+  rm -rf -- "$dir"
+}
+
+finish_pr() {
+  local status=$?
+  trap - EXIT INT TERM HUP
+  cleanup_work_tmp
+  state_unlock force
+  exit "$status"
+}
+
+trap finish_pr EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
 need_cmd() {
   local name="$1"
   local bin="$2"
@@ -629,18 +673,14 @@ validate_metadata() {
 }
 
 diffs_match_review() {
-  local unit file got
+  local unit got
   for unit in "$@"; do
-    file=$(mktemp)
-    if ! write_module_diff "$file" "$unit"; then
-      rm -f -- "$file"
-      ui_error "Could not read the complete ${unit} diff."
+    if ! got=$(module_change_sha256 "$unit" "$BASE_REMOTE_SHA"); then
+      ui_error "Could not fingerprint the ${unit} changes."
       return 1
     fi
-    got=$("$GIT" hash-object "$file")
-    rm -f -- "$file"
-    if [ "$got" != "${DIFF_SHA[$unit]:-}" ]; then
-      ui_error "The ${unit} changes no longer match the reviewed diff."
+    if [ "$got" != "${CHANGE_SHA[$unit]:-}" ]; then
+      ui_error "The ${unit} changes no longer match the reviewed changes."
       return 1
     fi
   done
@@ -779,7 +819,7 @@ run_policy() {
     closes_flag=false
   fi
   "$GIT" diff --name-only "$base" HEAD >"$files"
-  if ! POLICY_BASE_SHA="$base" bash "$script_dir/pr-policy.sh" \
+  if ! POLICY_BASE_SHA="$base" POLICY_HEAD_SHA="$("$GIT" rev-parse HEAD)" bash "$script_dir/pr-policy.sh" \
     --title "$title" \
     --body-file "$body_file" \
     --files-file "$files" \
@@ -887,41 +927,33 @@ reconcile_recorded_commits() {
   local base_sha="$2"
   local state_json="$3"
   shift 3
-  local commit subj scope unit stored first matched
+  local commit unit stored got have matched
   while IFS= read -r commit; do
     [ -n "$commit" ] || continue
     if printf '%s' "$state_json" | "$JQ" -e --arg sha "$commit" '.commits | to_entries | any(.value == $sha)' >/dev/null; then
       continue
     fi
-    subj=$("$GIT" log -1 --format=%s "$commit")
-    scope=""
-    local file one="" count=0
-    while IFS= read -r -d '' file; do
-      [ -n "$file" ] || continue
-      one=$(category_for_path "$file")
-      if [ -z "$scope" ]; then
-        scope=$one
-      elif [ "$scope" != "$one" ]; then
-        scope="mixed"
-      fi
-      count=$((count + 1))
-    done < <("$GIT" diff-tree --no-commit-id --name-only -z -r "$commit")
-    matched=0
-    if [ "$count" -gt 0 ] && [ "$scope" != "mixed" ] && [ -n "$scope" ]; then
-      stored=$(printf '%s' "$state_json" | "$JQ" -r --arg unit "$scope" '.messages[$unit] // empty')
-      first=${stored%%$'\n'*}
-      if [ -n "$stored" ] && [ "$subj" = "$first" ]; then
-        local have
-        have=$(printf '%s' "$state_json" | "$JQ" -r --arg unit "$scope" '.commits[$unit] // empty')
-        if [ -z "$have" ]; then
-          patch_issue "$issue" '.issues[$id].commits[$unit] = $sha' --arg unit "$scope" --arg sha "$commit" || die "Could not record an existing ${scope} commit."
-          matched=1
-          state_json=$(issue_state "$issue")
-        fi
-      fi
+    if ! got=$(commit_change_sha256 "$commit" "$base_sha"); then
+      die "Could not fingerprint commit ${commit}. It was not rewritten."
     fi
-    if [ "$matched" -ne 1 ]; then
-      die "Branch has commit ${commit} that this command did not record. It was not rewritten."
+    matched=""
+    for unit in "$@"; do
+      stored=$(printf '%s' "$state_json" | "$JQ" -r --arg unit "$unit" '.change_sha256[$unit] // empty')
+      [ "$got" = "$stored" ] || continue
+      have=$(printf '%s' "$state_json" | "$JQ" -r --arg unit "$unit" '.commits[$unit] // empty')
+      if [ -n "$have" ] && [ "$have" != "$commit" ]; then
+        die "Commit ${commit} matches the reviewed ${unit} changes, and ${have} is already recorded. Nothing was rewritten."
+      fi
+      matched=$unit
+      break
+    done
+    if [ -z "$matched" ]; then
+      die "Branch has commit ${commit} that does not match a reviewed module change. It was not rewritten."
+    fi
+    have=$(printf '%s' "$state_json" | "$JQ" -r --arg unit "$matched" '.commits[$matched] // empty')
+    if [ -z "$have" ]; then
+      patch_issue "$issue" '.issues[$id].commits[$unit] = $sha' --arg unit "$matched" --arg sha "$commit" || die "Could not record an existing ${matched} commit."
+      state_json=$(issue_state "$issue")
     fi
   done < <("$GIT" rev-list --no-merges --reverse "${base_sha}..HEAD")
 }
@@ -939,46 +971,116 @@ run_mutations() {
   mapfile -t modules < <(printf '%s' "$state_json" | "$JQ" -r '.modules[]')
   body_file=$(mktemp)
   printf '%s\n' "$(printf '%s' "$state_json" | "$JQ" -r '.pr_body')" >"$body_file"
-  local unit recorded sha file got
+  local unit stored recorded got any_recorded=0 branch_exists=0
+  if "$GIT" show-ref --verify --quiet "refs/heads/${branch}"; then
+    branch_exists=1
+  fi
   for unit in "${modules[@]}"; do
+    stored=$(printf '%s' "$state_json" | "$JQ" -r --arg unit "$unit" '.change_sha256[$unit] // empty')
     recorded=$(printf '%s' "$state_json" | "$JQ" -r --arg unit "$unit" '.commits[$unit] // empty')
-    sha=$(printf '%s' "$state_json" | "$JQ" -r --arg unit "$unit" '.diff_sha256[$unit] // empty')
-    [ -z "$recorded" ] || continue
-    [ -n "$sha" ] || continue
-    file=$(mktemp)
-    if ! write_module_diff "$file" "$unit"; then
-      rm -f -- "$file" "$body_file"
-      die "Could not read the complete ${unit} diff. Nothing new was committed."
-    fi
-    got=$("$GIT" hash-object "$file")
-    rm -f -- "$file"
-    if [ "$got" != "$sha" ]; then
+    if [ -z "$stored" ]; then
       rm -f -- "$body_file"
-      die "The ${unit} changes no longer match the reviewed diff. Nothing new was committed."
+      die "The saved contribution for ${unit} has no reviewed change fingerprint. An older diff hash is not a content check. Nothing was committed or pushed. Keep any commits you still want, then remove the unfinished local state and start again."
+    fi
+    if [ -n "$recorded" ]; then
+      any_recorded=1
+      if ! "$GIT" cat-file -e "${recorded}^{commit}" 2>/dev/null; then
+        rm -f -- "$body_file"
+        die "The recorded ${unit} commit ${recorded} is not in this repository. It was not recreated, and nothing was pushed."
+      fi
+      if ! got=$(commit_change_sha256 "$recorded" "$base_sha"); then
+        rm -f -- "$body_file"
+        die "Could not fingerprint the recorded ${unit} commit ${recorded}."
+      fi
+      if [ "$got" != "$stored" ]; then
+        rm -f -- "$body_file"
+        die "The recorded ${unit} commit ${recorded} does not match the reviewed changes. It was left in place and was not rewritten. It was not pushed."
+      fi
     fi
   done
+  # No branch and no commit yet: the worktree must still match before the branch exists.
+  # A branch that already has the commit is reconciled after the switch. The worktree
+  # is clean in that case, so it is not compared here.
+  if [ "$any_recorded" -eq 1 ] && [ "$branch_exists" -eq 0 ]; then
+    rm -f -- "$body_file"
+    die "Branch ${branch} is gone. Saved commits were not recreated, and nothing was pushed."
+  fi
+  if [ "$branch_exists" -eq 0 ] && [ "$any_recorded" -eq 0 ]; then
+    for unit in "${modules[@]}"; do
+      stored=$(printf '%s' "$state_json" | "$JQ" -r --arg unit "$unit" '.change_sha256[$unit] // empty')
+      if ! got=$(module_change_sha256 "$unit" "$base_sha"); then
+        rm -f -- "$body_file"
+        die "Could not fingerprint the ${unit} changes. Nothing new was committed."
+      fi
+      if [ "$got" != "$stored" ]; then
+        rm -f -- "$body_file"
+        die "The ${unit} changes no longer match the reviewed changes. Nothing new was committed."
+      fi
+    done
+  fi
   ensure_branch "$issue" "$branch" "$base_sha"
   state_json=$(issue_state "$issue")
   reconcile_recorded_commits "$issue" "$base_sha" "$state_json" "${modules[@]}"
-  local unit message sha paths_n
+  local unit message sha paths_n stored got new
   for unit in "${modules[@]}"; do
     state_json=$(issue_state "$issue")
     sha=$(printf '%s' "$state_json" | "$JQ" -r --arg unit "$unit" '.commits[$unit] // empty')
+    stored=$(printf '%s' "$state_json" | "$JQ" -r --arg unit "$unit" '.change_sha256[$unit] // empty')
     message=$(printf '%s' "$state_json" | "$JQ" -r --arg unit "$unit" '.messages[$unit] // empty')
     [ -n "$message" ] || die "The reviewed message for ${unit} is missing."
+    [ -n "$stored" ] || die "The saved contribution for ${unit} has no reviewed change fingerprint. Nothing new was committed."
     paths_n=$(nul_list "$unit" | tr -cd '\0' | wc -c | tr -d ' ')
-    if [ -n "$sha" ] && "$GIT" cat-file -e "${sha}^{commit}" 2>/dev/null; then
+    if [ -n "$sha" ]; then
+      if ! "$GIT" cat-file -e "${sha}^{commit}" 2>/dev/null; then
+        die "The recorded ${unit} commit ${sha} is not in this repository. It was not recreated, and nothing was pushed."
+      fi
+      if ! got=$(commit_change_sha256 "$sha" "$base_sha"); then
+        die "Could not fingerprint the recorded ${unit} commit ${sha}."
+      fi
+      if [ "$got" != "$stored" ]; then
+        die "The recorded ${unit} commit ${sha} does not match the reviewed changes. It was left in place and was not rewritten. It was not pushed."
+      fi
       if [ "$paths_n" -eq 0 ]; then
         ui_info "Keeping the existing ${unit} commit ${sha}."
         continue
       fi
       die "Module ${unit} already has commit ${sha} and still has uncommitted changes. No second commit was created."
     fi
+    if ! got=$(module_change_sha256 "$unit" "$base_sha"); then
+      die "Could not fingerprint the ${unit} changes. Nothing new was committed."
+    fi
+    if [ "$got" != "$stored" ]; then
+      die "The ${unit} changes no longer match the reviewed changes. Nothing new was committed."
+    fi
     commit_module "$issue" "$unit" "$message"
+    new=$("$GIT" rev-parse HEAD)
+    if ! got=$(commit_change_sha256 "$new" "$base_sha"); then
+      die "Could not fingerprint the ${unit} commit ${new}. The commit was left in place and was not pushed."
+    fi
+    if [ "$got" != "$stored" ]; then
+      die "The ${unit} commit ${new} does not match the reviewed changes. The commit was left in place and was not rewritten. It was not pushed."
+    fi
   done
   if ! range_is_selected "$base_sha" "${modules[@]}"; then
     die "The branch contains an unselected change. It was not pushed."
   fi
+  state_json=$(issue_state "$issue")
+  for unit in "${modules[@]}"; do
+    sha=$(printf '%s' "$state_json" | "$JQ" -r --arg unit "$unit" '.commits[$unit] // empty')
+    stored=$(printf '%s' "$state_json" | "$JQ" -r --arg unit "$unit" '.change_sha256[$unit] // empty')
+    if [ -z "$sha" ] || ! "$GIT" cat-file -e "${sha}^{commit}" 2>/dev/null; then
+      die "Module ${unit} has no recorded commit. It was not pushed."
+    fi
+    if ! "$GIT" merge-base --is-ancestor "$sha" HEAD; then
+      die "The recorded ${unit} commit ${sha} is not on this branch. It was not pushed."
+    fi
+    if ! got=$(commit_change_sha256 "$sha" "$base_sha"); then
+      die "Could not fingerprint the ${unit} commit before the push."
+    fi
+    if [ "$got" != "$stored" ]; then
+      die "The ${unit} commit ${sha} does not match the reviewed changes. It was not pushed."
+    fi
+  done
   if ! run_policy "$base_sha" "$title" "$body_file" "$issue" "$closes"; then
     die "The pull request text does not pass policy. The branch was not pushed."
   fi
@@ -1023,6 +1125,7 @@ cmd_create() {
   [ "$#" -le 1 ] || die "Usage: nix run .#pr -- create <issue-number>"
   [[ "$issue" =~ ^[0-9]+$ ]] || die "Usage: nix run .#pr -- create <issue-number>"
   require_repo_root || die "This command must run inside the repository."
+  begin_work_tmp
   need_cmd git "$GIT"
   need_cmd gh "$GH"
   need_cmd jq "$JQ"
@@ -1136,7 +1239,7 @@ cmd_create() {
 
   declare -A MESSAGES=()
   declare -A DIFF_FILE=()
-  declare -A DIFF_SHA=()
+  declare -A CHANGE_SHA=()
   local message commits_text=""
   for unit in "${ordered[@]}"; do
     DIFF_FILE[$unit]=$(mktemp)
@@ -1146,7 +1249,9 @@ cmd_create() {
     if [ ! -s "${DIFF_FILE[$unit]}" ]; then
       die "The complete diff for ${unit} is empty. Nothing was changed."
     fi
-    DIFF_SHA[$unit]=$("$GIT" hash-object "${DIFF_FILE[$unit]}")
+    if ! CHANGE_SHA[$unit]=$(module_change_sha256 "$unit" "$BASE_REMOTE_SHA"); then
+      die "Could not fingerprint the ${unit} changes. Nothing was changed."
+    fi
   done
   for unit in "${ordered[@]}"; do
     ui_info "Asking Cursor Agent for the ${unit} commit message."
@@ -1246,7 +1351,7 @@ cmd_create() {
   for unit in "${ordered[@]}"; do
     messages_json=$(printf '%s' "$messages_json" | "$JQ" --arg k "$unit" --arg v "${MESSAGES[$unit]}" '. + {($k): $v}')
     commits_json=$(printf '%s' "$commits_json" | "$JQ" --arg k "$unit" '. + {($k): ""}')
-    sha_json=$(printf '%s' "$sha_json" | "$JQ" --arg k "$unit" --arg v "${DIFF_SHA[$unit]}" '. + {($k): $v}')
+    sha_json=$(printf '%s' "$sha_json" | "$JQ" --arg k "$unit" --arg v "${CHANGE_SHA[$unit]}" '. + {($k): $v}')
     paths_json=$(
       write_selected_files /dev/stdout "$unit" | "$JQ" -R . | "$JQ" -s --arg k "$unit" --argjson base "$paths_json" '$base + {($k): .}'
     )
@@ -1265,7 +1370,7 @@ cmd_create() {
       --argjson messages "$messages_json" \
       --argjson commits "$commits_json" \
       --argjson paths "$paths_json" \
-      --argjson diff_sha256 "$sha_json" \
+      --argjson change_sha256 "$sha_json" \
       '{
         kind: "issue",
         issue: ($issue | tonumber),
@@ -1276,7 +1381,7 @@ cmd_create() {
         messages: $messages,
         commits: $commits,
         paths: $paths,
-        diff_sha256: $diff_sha256,
+        change_sha256: $change_sha256,
         pr_title: $title,
         pr_body: $body,
         closes: ($closes == 1),

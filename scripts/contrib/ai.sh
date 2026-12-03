@@ -76,23 +76,40 @@ cursor_agent_ensure_login() {
   cursor_agent_status
 }
 
-# Ask mode receives the prompt as one argument. A prompt that does not fit
-# is rejected. The diff is not trimmed to make it fit.
-prompt_fits_argument() {
-  local file="$1"
-  local max size env_size
-  max=$(getconf ARG_MAX 2>/dev/null || printf '%s' 2097152)
-  size=$(wc -c <"$file" | tr -d ' ')
-  if [ -r /proc/self/environ ]; then
-    env_size=$(wc -c </proc/self/environ | tr -d ' ')
-  else
-    env_size=0
-  fi
-  if [ $((size + env_size + 8192)) -ge "$max" ]; then
-    AI_ERROR="The prompt is ${size} bytes and does not fit in one Cursor Agent argument. The diff was not shortened, and no contribution was created."
-    return 1
-  fi
-  return 0
+# Describe a Cursor Agent failure without treating it as a shortened diff.
+# A timeout, a killed process, an authentication failure, and a context-limit
+# report are different limits. None of them means the prompt was trimmed.
+cursor_agent_failure() {
+  local code="$1"
+  local errfile="$2"
+  local secs="$3"
+  local tail
+  tail=$(tail -c 1500 "$errfile" 2>/dev/null || true)
+  case "$code" in
+    124)
+      AI_ERROR="Cursor Agent timed out after ${secs} seconds. This is an execution timeout. The prompt was not shortened, and workspace trust was not changed."
+      ;;
+    126|127)
+      AI_ERROR="Cursor Agent could not be started (status ${code}). The prompt was not shortened."
+      ;;
+    137)
+      AI_ERROR="Cursor Agent was killed (status 137). This usually means the process ran out of memory. It is not an operating-system argument limit. The prompt was not shortened."
+      ;;
+    *)
+      if printf '%s' "$tail" | grep -Eqi 'argument list too long|E2BIG'; then
+        AI_ERROR="The operating system rejected the Cursor Agent process (argument list too long). The prompt itself was passed on standard input and was not shortened."
+      elif printf '%s' "$tail" | grep -Eqi 'not logged in|authentication|unauthorized|login'; then
+        AI_ERROR="Cursor Agent authentication failed. The prompt was not shortened. ${tail}"
+      elif printf '%s' "$tail" | grep -Eqi 'workspace trust|not trusted'; then
+        AI_ERROR="Cursor Agent stopped on a workspace trust check. Trust was not changed. The prompt was not shortened. ${tail}"
+      elif printf '%s' "$tail" | grep -Eqi 'context length|maximum context|context window|too many tokens'; then
+        AI_ERROR="Cursor Agent reported a model context limit. The prompt was passed through in full and was not shortened. ${tail}"
+      else
+        AI_ERROR="${tail:-Cursor Agent failed with status ${code}.}"
+        AI_ERROR="${AI_ERROR}"$'\n'"The prompt was passed on standard input and was not shortened. Workspace trust was not changed."
+      fi
+      ;;
+  esac
 }
 
 # Run a redacted prompt in ask mode. Ask mode does not write files.
@@ -100,7 +117,16 @@ prompt_fits_argument() {
 # when one is available, so Cursor applies the trust decision already made for
 # that directory. That pairing is not a filesystem sandbox: the agent is not
 # confined to the temporary directory. --trust, --force, and --yolo are not
-# passed. Prints the model text. Sets AI_ERROR and returns non-zero on failure.
+# passed.
+#
+# The prompt is the standard input of the process, not a command argument.
+# cursor-agent 2026.12.02-5c6ebdc reads that stream only when standard input
+# is not a terminal and no prompt argument was given (build-prompt.ts). It
+# trims leading and trailing whitespace. Passing the prompt as one argument
+# is subject to MAX_ARG_STRLEN (32 pages, including the terminating NUL),
+# which getconf ARG_MAX does not report. A response does not prove that the
+# model used every byte of the prompt.
+# Prints the model text. Sets AI_ERROR and returns non-zero on failure.
 cursor_agent_text() {
   local prompt_file="$1"
   local secs="${2:-$AI_TIMEOUT_SEC}"
@@ -114,7 +140,8 @@ cursor_agent_text() {
   prompt=$(mktemp)
   cp -- "$prompt_file" "$prompt"
   ai_redact_file "$prompt"
-  if ! prompt_fits_argument "$prompt"; then
+  if [ ! -s "$prompt" ]; then
+    AI_ERROR="The prompt is empty after redaction. Nothing was sent to Cursor Agent."
     rm -f -- "$prompt"
     return 1
   fi
@@ -130,7 +157,7 @@ cursor_agent_text() {
       --model auto \
       -p \
       --output-format text \
-      "$(cat "$prompt")" >"$out" 2>"$err"
+      <"$prompt" >"$out" 2>"$err"
   )
   then
     code=0
@@ -140,18 +167,12 @@ cursor_agent_text() {
   rm -rf -- "$work"
   rm -f -- "$prompt"
   if [ "$code" -ne 0 ]; then
-    if [ "$code" -eq 124 ]; then
-      AI_ERROR="Cursor Agent timed out after ${secs} seconds. Workspace trust was not changed."
-    else
-      AI_ERROR=$(tail -c 1500 "$err" 2>/dev/null || true)
-      [ -n "$AI_ERROR" ] || AI_ERROR="Cursor Agent failed with status ${code}."
-      AI_ERROR="${AI_ERROR}"$'\n'"Workspace trust was not changed."
-    fi
+    cursor_agent_failure "$code" "$err" "$secs"
     rm -f -- "$err" "$out"
     return 1
   fi
   if [ ! -s "$out" ]; then
-    AI_ERROR="Cursor Agent returned no text. $(tail -c 500 "$err" 2>/dev/null || true)"
+    AI_ERROR="Cursor Agent returned no text. The prompt was not shortened. $(tail -c 500 "$err" 2>/dev/null || true)"
     rm -f -- "$err" "$out"
     return 1
   fi

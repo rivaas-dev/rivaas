@@ -552,6 +552,170 @@ write_module_diff() {
   return 0
 }
 
+# SHA-256 of the Git outcome for one module.
+# present lines are the mode and blob Git will commit, including binary and
+# sensitive files. absent lines are deletions and rename sources.
+# The digest is sha256sum of that manifest. It is not a hash of the AI diff,
+# and git hash-object is not called SHA-256 here.
+# A temporary index is used so clean filters run without touching the real index.
+sha256_file() {
+  local file="$1"
+  local bin sum
+  bin=${SHA256SUM:-sha256sum}
+  if [ ! -x "$bin" ] && ! command -v "$bin" >/dev/null 2>&1; then
+    printf 'sha256sum is not available. The change fingerprint was not computed.\n' >&2
+    return 1
+  fi
+  sum=$("$bin" -- "$file") || return 1
+  printf '%s\n' "${sum%% *}"
+}
+
+# Mode and blob of the worktree file, as git add would record them.
+present_entry() {
+  local path="$1"
+  local index out line mode oid
+  index=$(mktemp)
+  out=$(mktemp)
+  rm -f -- "$index"
+  if ! GIT_INDEX_FILE="$index" "$GIT" read-tree HEAD \
+    || ! GIT_INDEX_FILE="$index" "$GIT" add -- "$path" \
+    || ! GIT_INDEX_FILE="$index" "$GIT" ls-files -s -z -- "$path" >"$out"
+  then
+    rm -f -- "$index" "$out"
+    return 1
+  fi
+  rm -f -- "$index"
+  # ls-files -z ends each record with NUL. A command substitution would drop it.
+  IFS= read -r -d '' line <"$out" || true
+  rm -f -- "$out"
+  [ -n "$line" ] || return 1
+  mode=${line%% *}
+  oid=${line#* }
+  oid=${oid%% *}
+  [ -n "$mode" ] && [ -n "$oid" ] || return 1
+  printf '%s\t%s\n' "$mode" "$oid"
+}
+
+# Sorted manifest for the selected worktree changes of one module.
+write_worktree_manifest() {
+  local unit="$1"
+  local base="$2"
+  local dest="$3"
+  local kind path old failed entry mode oid raw
+  raw=$(mktemp)
+  failed=0
+  printf 'base\t%s\n' "$base" >"$raw"
+  while IFS= read -r -d '' kind && IFS= read -r -d '' path && IFS= read -r -d '' old; do
+    case "$kind" in
+      unmerged|skip) continue ;;
+    esac
+    if [ "$kind" = renamed ] && [ -n "$old" ]; then
+      printf 'absent\t%s\n' "$old" >>"$raw"
+    fi
+    if [ ! -e "$path" ] && [ ! -L "$path" ]; then
+      printf 'absent\t%s\n' "$path" >>"$raw"
+      continue
+    fi
+    if ! entry=$(present_entry "$path"); then
+      printf 'Could not fingerprint %s.\n' "$path" >&2
+      failed=1
+      break
+    fi
+    mode=${entry%%$'\t'*}
+    oid=${entry#*$'\t'}
+    printf 'present\t%s\t%s\t%s\n' "$mode" "$oid" "$path" >>"$raw"
+  done < <(list_module_changes "$unit")
+  if [ "$failed" -ne 0 ]; then
+    rm -f -- "$raw"
+    return 1
+  fi
+  LC_ALL=C sort -o "$dest" "$raw"
+  rm -f -- "$raw"
+}
+
+# Sorted manifest for the diff of one commit against its parent.
+write_commit_manifest() {
+  local commit="$1"
+  local base="$2"
+  local dest="$3"
+  local parent meta path newpath newmode newoid status raw
+  parent=$("$GIT" rev-parse "${commit}^" 2>/dev/null) || return 1
+  raw=$(mktemp)
+  printf 'base\t%s\n' "$base" >"$raw"
+  while IFS= read -r -d '' meta && IFS= read -r -d '' path; do
+    [ -n "$meta" ] || continue
+    meta=${meta#:}
+    # shellcheck disable=SC2086
+    set -- $meta
+    newmode=$2
+    newoid=$4
+    status=$5
+    case "$status" in
+      A|M|T)
+        printf 'present\t%s\t%s\t%s\n' "$newmode" "$newoid" "$path" >>"$raw"
+        ;;
+      D)
+        printf 'absent\t%s\n' "$path" >>"$raw"
+        ;;
+      R*)
+        IFS= read -r -d '' newpath || {
+          rm -f -- "$raw"
+          return 1
+        }
+        printf 'absent\t%s\n' "$path" >>"$raw"
+        printf 'present\t%s\t%s\t%s\n' "$newmode" "$newoid" "$newpath" >>"$raw"
+        ;;
+      C*)
+        IFS= read -r -d '' newpath || {
+          rm -f -- "$raw"
+          return 1
+        }
+        printf 'present\t%s\t%s\t%s\n' "$newmode" "$newoid" "$newpath" >>"$raw"
+        ;;
+      *)
+        rm -f -- "$raw"
+        return 1
+        ;;
+    esac
+  done < <("$GIT" diff-tree -r --raw -z "$parent" "$commit")
+  LC_ALL=C sort -o "$dest" "$raw"
+  rm -f -- "$raw"
+}
+
+module_change_sha256() {
+  local unit="$1"
+  local base="$2"
+  local manifest sum
+  manifest=$(mktemp)
+  if ! write_worktree_manifest "$unit" "$base" "$manifest"; then
+    rm -f -- "$manifest"
+    return 1
+  fi
+  sum=$(sha256_file "$manifest") || {
+    rm -f -- "$manifest"
+    return 1
+  }
+  rm -f -- "$manifest"
+  printf '%s\n' "$sum"
+}
+
+commit_change_sha256() {
+  local commit="$1"
+  local base="$2"
+  local manifest sum
+  manifest=$(mktemp)
+  if ! write_commit_manifest "$commit" "$base" "$manifest"; then
+    rm -f -- "$manifest"
+    return 1
+  fi
+  sum=$(sha256_file "$manifest") || {
+    rm -f -- "$manifest"
+    return 1
+  }
+  rm -f -- "$manifest"
+  printf '%s\n' "$sum"
+}
+
 module_diff_text() {
   local unit="$1"
   local limit="${2:-20000}"
@@ -649,6 +813,8 @@ TSORT="${TSORT:-tsort}"
 
 # Scope of a path using the working tree and any given revisions.
 # A module that exists only on the branch, or only on the base, still counts.
+# POLICY_WORKTREE=1 also accepts a go.mod that exists only in the worktree.
+# Committed checks leave that unset and pass the base and head revisions.
 scope_in_revs() {
   local path="$1"
   shift
@@ -660,7 +826,7 @@ scope_in_revs() {
   }
   while [ -n "$dir" ] && [ "$dir" != "." ] && [ "$dir" != "/" ]; do
     if ! is_auxiliary_dir "$dir"; then
-      if [ "$#" -eq 0 ] && [ -f "$dir/go.mod" ]; then
+      if { [ "$#" -eq 0 ] || [ "${POLICY_WORKTREE:-}" = 1 ]; } && [ -f "$dir/go.mod" ]; then
         printf '%s\n' "$dir"
         return 0
       fi
@@ -1013,8 +1179,8 @@ prose_has_em_dash() {
 # The first argument is a file with one affected module name per line.
 # The section text is read from stdin, after HTML comments are removed.
 # Codes: empty, not-a-list, none-mixed, unknown-module, duplicate-module,
-# ungrouped, headings-only, alert-without-breaks, duplicate-alert,
-# empty-alert, repeated-label, missing-label, nested, mkdocs.
+# ungrouped, headings-only, alert-without-breaks, bullet-after-alert,
+# duplicate-alert, empty-alert, repeated-label, missing-label, nested, mkdocs.
 # A TIP alert outside this section is ignored. The caller strips comments.
 breaking_structure_problems() {
   local modules_file="$1"
@@ -1080,6 +1246,8 @@ breaking_structure_problems() {
     }
     /^[-*][[:space:]]/ {
       seen_bullet = 1
+      key = (current == "" ? "(root)" : current)
+      if (alerts[key] >= 1) print "bullet-after-alert"
       if (current == "") {
         root_bullets++
         if (nmodules > 1) print "ungrouped"

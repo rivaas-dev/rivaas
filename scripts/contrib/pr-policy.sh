@@ -108,13 +108,25 @@ esac
 
 known_scope() {
   local scope="$1"
+  local rev
   if is_contrib "$scope"; then
     return 0
   fi
   if is_auxiliary_dir "$scope"; then
     return 1
   fi
-  "$GIT" cat-file -e "HEAD:${scope}/go.mod" 2>/dev/null
+  # Before any commit, a new module exists only as a worktree go.mod.
+  # After commits exist, a deleted module still exists in the base revision.
+  if [ "$METADATA_ONLY" = true ] && [ -f "${scope}/go.mod" ]; then
+    return 0
+  fi
+  for rev in ${POLICY_HEAD_SHA:-} ${POLICY_BASE_SHA:-} HEAD; do
+    [ -n "$rev" ] || continue
+    if "$GIT" cat-file -e "${rev}:${scope}/go.mod" 2>/dev/null; then
+      return 0
+    fi
+  done
+  return 1
 }
 
 summary_text() {
@@ -171,7 +183,15 @@ fi
 declare -A scopes_hit=()
 while IFS= read -r file; do
   [ -z "$file" ] && continue
-  scope=$(scope_in_revs "$file" HEAD)
+  if [ "$METADATA_ONLY" = true ]; then
+    POLICY_WORKTREE=1
+  fi
+  if [ -n "${POLICY_HEAD_SHA:-}" ] || [ -n "${POLICY_BASE_SHA:-}" ]; then
+    # shellcheck disable=SC2086
+    scope=$(scope_in_revs "$file" ${POLICY_HEAD_SHA:-} ${POLICY_BASE_SHA:-})
+  else
+    scope=$(scope_in_revs "$file" HEAD)
+  fi
   if [ -z "$scope" ]; then
     policy_error "Could not assign \"${file}\" to a module or contrib."
     continue
@@ -341,6 +361,9 @@ while IFS= read -r problem; do
       ;;
     alert-without-breaks)
       policy_error "A migration alert must follow that module's breaking-change bullets."
+      ;;
+    bullet-after-alert)
+      policy_error "A breaking-change bullet appears after that module's migration alert. Put every bullet for the module first, then at most one alert."
       ;;
     duplicate-alert)
       policy_error "A module has more than one migration alert. Use one alert after that module's bullets."

@@ -20,6 +20,7 @@ in
       export GO=${pkgs.go}/bin/go
       export TSORT=${pkgs.coreutils}/bin/tsort
       export TIMEOUT=${pkgs.coreutils}/bin/timeout
+      export SHA256SUM=${pkgs.coreutils}/bin/sha256sum
       export AI_TIMEOUT_SEC=90
       if [ -n "''${CURSOR_AGENT:-}" ]; then
         export CURSOR_AGENT
