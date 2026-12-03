@@ -22,38 +22,49 @@ import (
 // Formatter defines how errors are formatted in HTTP responses.
 // Implementations are framework-agnostic and work with any HTTP handler.
 //
+// Format does not choose or change the HTTP status. The caller resolves
+// the status, then passes it in. See [StatusResolver].
+//
 // Example:
 //
+//	resolver := errors.DefaultStatusResolver{}
 //	formatter := errors.MustNew(errors.WithRFC9457("https://api.example.com/problems"))
-//	response := formatter.Format(req, err)
+//	status := resolver.Resolve(err)
+//	response := formatter.Format(req, status, err)
 //	w.Header().Set("Content-Type", response.ContentType)
-//	w.WriteHeader(response.Status)
+//	w.WriteHeader(status)
 //	json.NewEncoder(w).Encode(response.Body)
 type Formatter interface {
 	// Format converts an error into HTTP response components.
-	// It returns status code, content-type, and response body.
+	// status is copied into the body. Format does not validate it or
+	// replace it with a status read from err.
+	//
+	// err must be non-nil. A nil err panics.
 	//
 	// Example:
 	//
-	//	response := formatter.Format(req, err)
+	//	response := formatter.Format(req, status, err)
 	//	w.Header().Set("Content-Type", response.ContentType)
-	//	w.WriteHeader(response.Status)
+	//	w.WriteHeader(status)
 	//	json.NewEncoder(w).Encode(response.Body)
 	//
 	// Parameters:
 	//   - req: HTTP request context (used for instance URI in RFC9457)
+	//   - status: HTTP status chosen by the caller
 	//   - err: Error to format
 	//
-	// Returns a Response containing status code, content type, and body.
-	Format(req *http.Request, err error) Response
+	// Returns a Response containing content type, body, and optional headers.
+	// The caller writes status.
+	Format(req *http.Request, status int, err error) Response
 }
 
 // Response represents a formatted error response.
-// It contains all components needed to write an HTTP error response.
+// It contains the components needed to write an HTTP error body.
+// The caller owns the HTTP status and must not read it from Response.
 //
 // Example:
 //
-//	response := formatter.Format(req, err)
+//	response := formatter.Format(req, status, err)
 //	w.Header().Set("Content-Type", response.ContentType)
 //	if response.Headers != nil {
 //		for k, v := range response.Headers {
@@ -62,12 +73,9 @@ type Formatter interface {
 //			}
 //		}
 //	}
-//	w.WriteHeader(response.Status)
+//	w.WriteHeader(status)
 //	json.NewEncoder(w).Encode(response.Body)
 type Response struct {
-	// Status is the HTTP status code.
-	Status int
-
 	// ContentType is the Content-Type header value.
 	ContentType string
 
@@ -187,20 +195,15 @@ func MustNew(opts ...Option) Formatter {
 func formatterFromConfig(cfg *config) Formatter {
 	switch cfg.kind {
 	case kindJSONAPI:
-		return &JSONAPI{
-			StatusResolver: cfg.statusResolver,
-		}
+		return &JSONAPI{}
 	case kindSimple:
-		return &Simple{
-			StatusResolver: cfg.statusResolver,
-		}
+		return &Simple{}
 	case kindRFC9457, 0:
 		fallthrough
 	default:
 		return &RFC9457{
 			BaseURL:          cfg.rfc9457BaseURL,
 			TypeResolver:     cfg.typeResolver,
-			StatusResolver:   cfg.statusResolver,
 			ErrorIDGenerator: cfg.errorIDGenerator,
 			DisableErrorID:   cfg.disableErrorID,
 		}

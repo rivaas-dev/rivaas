@@ -26,18 +26,18 @@ import (
 // It produces responses with Content-Type "application/vnd.api+json".
 // See: https://jsonapi.org/format/#errors
 //
+// The caller supplies the HTTP status. Format copies it into each error
+// object and does not read a status from the error.
+//
 // Example:
 //
 //	formatter := errors.MustNew(errors.WithJSONAPI())
-//	response := formatter.Format(req, err)
+//	status := errors.DefaultStatusResolver{}.Resolve(err)
+//	response := formatter.Format(req, status, err)
 //	w.Header().Set("Content-Type", response.ContentType)
-//	w.WriteHeader(response.Status)
+//	w.WriteHeader(status)
 //	json.NewEncoder(w).Encode(response.Body)
-type JSONAPI struct {
-	// StatusResolver determines HTTP status from error.
-	// If nil, uses ErrorType interface or defaults to 500.
-	StatusResolver func(err error) int
-}
+type JSONAPI struct{}
 
 // jsonAPIError represents a single error in JSON:API format.
 type jsonAPIError struct {
@@ -66,22 +66,25 @@ type jsonAPIErrorResponse struct {
 // If the error implements ErrorDetails, it converts field-level errors into multiple JSON:API error objects.
 // If the error implements ErrorCode, it includes the code in the error object.
 //
+// status is copied into each error object as a string. Format does not
+// replace it with a status declared by err. err must be non-nil.
+//
 // Example:
 //
 //	formatter := errors.MustNew(errors.WithJSONAPI())
-//	response := formatter.Format(req, err)
+//	status := errors.DefaultStatusResolver{}.Resolve(err)
+//	response := formatter.Format(req, status, err)
 //	w.Header().Set("Content-Type", response.ContentType)
-//	w.WriteHeader(response.Status)
+//	w.WriteHeader(status)
 //	json.NewEncoder(w).Encode(response.Body)
 //
 // Parameters:
 //   - req: HTTP request (currently unused, reserved for future use)
-//   - err: Error to format
+//   - status: HTTP status chosen by the caller
+//   - err: Error to format. Must be non-nil.
 //
 // Returns a Response with JSON:API formatted error.
-func (f *JSONAPI) Format(req *http.Request, err error) Response {
-	status := f.determineStatus(err)
-
+func (f *JSONAPI) Format(req *http.Request, status int, err error) Response {
 	var apiErrors []jsonAPIError
 
 	// Handle validation errors - convert to multiple JSON:API errors
@@ -176,30 +179,9 @@ func (f *JSONAPI) Format(req *http.Request, err error) Response {
 	}
 
 	return Response{
-		Status:      status,
 		ContentType: "application/vnd.api+json; charset=utf-8",
 		Body:        jsonAPIErrorResponse{Errors: apiErrors},
 	}
-}
-
-// determineStatus determines the HTTP status code for an error.
-// It checks StatusResolver first, then ErrorType interface, then defaults to 500.
-//
-// Parameters:
-//   - err: Error to determine status for
-//
-// Returns the HTTP status code.
-func (f *JSONAPI) determineStatus(err error) int {
-	if f.StatusResolver != nil {
-		return f.StatusResolver(err)
-	}
-
-	var typed ErrorType
-	if errors.As(err, &typed) {
-		return typed.HTTPStatus()
-	}
-
-	return http.StatusInternalServerError
 }
 
 // convertPathToPointer converts a field path to JSON Pointer format.

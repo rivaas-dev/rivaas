@@ -27,12 +27,16 @@ import (
 // RFC9457 formats errors as RFC 9457 Problem Details.
 // It produces responses with Content-Type "application/problem+json".
 //
+// The caller supplies the HTTP status. Format copies it into the problem
+// document and does not read a status from the error.
+//
 // Example:
 //
 //	formatter := errors.MustNew(errors.WithRFC9457("https://api.example.com/problems"))
-//	response := formatter.Format(req, err)
+//	status := errors.DefaultStatusResolver{}.Resolve(err)
+//	response := formatter.Format(req, status, err)
 //	w.Header().Set("Content-Type", response.ContentType)
-//	w.WriteHeader(response.Status)
+//	w.WriteHeader(status)
 //	json.NewEncoder(w).Encode(response.Body)
 type RFC9457 struct {
 	// BaseURL is prepended to problem type slugs to create full URIs.
@@ -41,11 +45,8 @@ type RFC9457 struct {
 
 	// TypeResolver maps error types/codes to problem type URIs.
 	// If nil, uses default mapping based on ErrorCode interface.
+	// It receives the error passed to Format. It does not choose the status.
 	TypeResolver func(err error) string
-
-	// StatusResolver determines HTTP status from error.
-	// If nil, uses default logic (ErrorType interface, then 500).
-	StatusResolver func(err error) int
 
 	// ErrorIDGenerator generates unique IDs for error tracking.
 	// If nil, uses default UUID-based generation.
@@ -110,21 +111,25 @@ func (p ProblemDetail) MarshalJSON() ([]byte, error) {
 // It determines the status code, problem type, and builds the problem detail structure.
 // If the error implements ErrorDetails or ErrorCode interfaces, those are included as extensions.
 //
+// status is copied into the problem document. Format does not replace it
+// with a status declared by err. err must be non-nil.
+//
 // Example:
 //
 //	formatter := errors.MustNew(errors.WithRFC9457("https://api.example.com/problems"))
-//	response := formatter.Format(req, err)
+//	status := errors.DefaultStatusResolver{}.Resolve(err)
+//	response := formatter.Format(req, status, err)
 //	w.Header().Set("Content-Type", response.ContentType)
-//	w.WriteHeader(response.Status)
+//	w.WriteHeader(status)
 //	json.NewEncoder(w).Encode(response.Body)
 //
 // Parameters:
 //   - req: HTTP request (used for instance URI)
-//   - err: Error to format
+//   - status: HTTP status chosen by the caller
+//   - err: Error to format. Must be non-nil.
 //
 // Returns a Response with RFC 9457 formatted error.
-func (f *RFC9457) Format(req *http.Request, err error) Response {
-	status := f.determineStatus(err)
+func (f *RFC9457) Format(req *http.Request, status int, err error) Response {
 	problemType := f.determineType(err)
 
 	p := ProblemDetail{
@@ -160,33 +165,9 @@ func (f *RFC9457) Format(req *http.Request, err error) Response {
 	}
 
 	return Response{
-		Status:      status,
 		ContentType: "application/problem+json; charset=utf-8",
 		Body:        p,
 	}
-}
-
-// determineStatus determines the HTTP status code for an error.
-// It checks StatusResolver first, then ErrorType interface, then defaults to 500.
-//
-// Parameters:
-//   - err: Error to determine status for
-//
-// Returns the HTTP status code.
-func (f *RFC9457) determineStatus(err error) int {
-	// Custom resolver takes precedence
-	if f.StatusResolver != nil {
-		return f.StatusResolver(err)
-	}
-
-	// Check if error declares its own status
-	var typed ErrorType
-	if errors.As(err, &typed) {
-		return typed.HTTPStatus()
-	}
-
-	// Default to 500
-	return http.StatusInternalServerError
 }
 
 // determineType determines the problem type URI for an error.

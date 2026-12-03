@@ -30,39 +30,39 @@ func TestRFC9457_Format(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name       string
-		formatter  Formatter
-		err        error
-		wantStatus int
-		wantType   string
+		name      string
+		formatter Formatter
+		err       error
+		status    int
+		wantType  string
 	}{
 		{
-			name:       "simple error",
-			formatter:  MustNew(WithRFC9457("https://api.example.com/problems")),
-			err:        &testError{message: "something went wrong"},
-			wantStatus: http.StatusInternalServerError,
-			wantType:   "about:blank",
+			name:      "simple error",
+			formatter: MustNew(WithRFC9457("https://api.example.com/problems")),
+			err:       &testError{message: "something went wrong"},
+			status:    http.StatusInternalServerError,
+			wantType:  "about:blank",
 		},
 		{
-			name:       "error with code",
-			formatter:  MustNew(WithRFC9457("https://api.example.com/problems")),
-			err:        &testErrorWithCode{message: "validation failed", code: "validation_error"},
-			wantStatus: http.StatusInternalServerError,
-			wantType:   "https://api.example.com/problems/validation_error",
+			name:      "error with code",
+			formatter: MustNew(WithRFC9457("https://api.example.com/problems")),
+			err:       &testErrorWithCode{message: "validation failed", code: "validation_error"},
+			status:    http.StatusBadRequest,
+			wantType:  "https://api.example.com/problems/validation_error",
 		},
 		{
-			name:       "error with status",
-			formatter:  MustNew(WithRFC9457("https://api.example.com/problems")),
-			err:        &testErrorWithStatus{message: "not found", status: http.StatusNotFound},
-			wantStatus: http.StatusNotFound,
-			wantType:   "about:blank",
+			name:      "supplied status overrides declared status",
+			formatter: MustNew(WithRFC9457("https://api.example.com/problems")),
+			err:       &testErrorWithStatus{message: "not found", status: http.StatusNotFound},
+			status:    http.StatusConflict,
+			wantType:  "about:blank",
 		},
 		{
-			name:       "error with code and status",
-			formatter:  MustNew(WithRFC9457("https://api.example.com/problems")),
-			err:        &testErrorFull{message: "bad request", code: "invalid_input", status: http.StatusBadRequest},
-			wantStatus: http.StatusBadRequest,
-			wantType:   "https://api.example.com/problems/invalid_input",
+			name:      "error with code uses supplied status",
+			formatter: MustNew(WithRFC9457("https://api.example.com/problems")),
+			err:       &testErrorFull{message: "bad request", code: "invalid_input", status: http.StatusBadRequest},
+			status:    http.StatusUnprocessableEntity,
+			wantType:  "https://api.example.com/problems/invalid_input",
 		},
 		{
 			name: "custom type resolver",
@@ -72,28 +72,16 @@ func TestRFC9457_Format(t *testing.T) {
 					return "https://api.example.com/problems/custom-type"
 				}),
 			),
-			err:        &testError{message: "test"},
-			wantStatus: http.StatusInternalServerError,
-			wantType:   "https://api.example.com/problems/custom-type",
+			err:      &testError{message: "test"},
+			status:   http.StatusInternalServerError,
+			wantType: "https://api.example.com/problems/custom-type",
 		},
 		{
-			name: "custom status resolver",
-			formatter: MustNew(
-				WithRFC9457("https://api.example.com/problems"),
-				WithProblemStatusResolver(func(error) int {
-					return http.StatusTeapot
-				}),
-			),
-			err:        &testError{message: "test"},
-			wantStatus: http.StatusTeapot,
-			wantType:   "about:blank",
-		},
-		{
-			name:       "no base URL",
-			formatter:  MustNew(WithRFC9457("")),
-			err:        &testErrorWithCode{message: "test", code: "test_code"},
-			wantStatus: http.StatusInternalServerError,
-			wantType:   "test_code",
+			name:      "no base URL",
+			formatter: MustNew(WithRFC9457("")),
+			err:       &testErrorWithCode{message: "test", code: "test_code"},
+			status:    http.StatusInternalServerError,
+			wantType:  "test_code",
 		},
 		{
 			name: "disabled error ID",
@@ -101,9 +89,9 @@ func TestRFC9457_Format(t *testing.T) {
 				WithRFC9457("https://api.example.com/problems"),
 				WithDisableProblemErrorID(),
 			),
-			err:        &testError{message: "test"},
-			wantStatus: http.StatusInternalServerError,
-			wantType:   "about:blank",
+			err:      &testError{message: "test"},
+			status:   http.StatusInternalServerError,
+			wantType: "about:blank",
 		},
 		{
 			name: "custom error ID generator",
@@ -113,9 +101,9 @@ func TestRFC9457_Format(t *testing.T) {
 					return "custom-id-123"
 				}),
 			),
-			err:        &testError{message: "test"},
-			wantStatus: http.StatusInternalServerError,
-			wantType:   "about:blank",
+			err:      &testError{message: "test"},
+			status:   http.StatusInternalServerError,
+			wantType: "about:blank",
 		},
 	}
 
@@ -123,17 +111,18 @@ func TestRFC9457_Format(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			req := httptest.NewRequest(http.MethodGet, "/test", nil)
-			response := tt.formatter.Format(req, tt.err)
+			response := tt.formatter.Format(req, tt.status, tt.err)
 
-			assert.Equal(t, tt.wantStatus, response.Status, "Status")
 			assert.Equal(t, "application/problem+json; charset=utf-8", response.ContentType, "ContentType")
 
 			body, ok := response.Body.(ProblemDetail)
 			require.True(t, ok, "Body is not ProblemDetail, got %T", response.Body)
 
 			assert.Equal(t, tt.wantType, body.Type, "Type")
-			assert.Equal(t, tt.wantStatus, body.Status, "Status")
+			assert.Equal(t, tt.status, body.Status, "Status")
+			assert.Equal(t, http.StatusText(tt.status), body.Title, "Title")
 			assert.Equal(t, tt.err.Error(), body.Detail, "Detail")
+			assert.Equal(t, "/test", body.Instance, "Instance")
 
 			// Check error_id unless disabled (only *RFC9457 has these fields)
 			if rfc, isRFC := tt.formatter.(*RFC9457); isRFC {
@@ -165,7 +154,7 @@ func TestRFC9457_Format_WithDetails(t *testing.T) {
 	}
 
 	req := httptest.NewRequest(http.MethodGet, "/test", nil)
-	response := formatter.Format(req, err)
+	response := formatter.Format(req, http.StatusBadRequest, err)
 
 	body, ok := response.Body.(ProblemDetail)
 	require.True(t, ok, "Body is not ProblemDetail, got %T", response.Body)

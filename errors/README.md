@@ -49,14 +49,16 @@ func handleGetUser(w http.ResponseWriter, req *http.Request) {
     user, err := getUser(req.URL.Query().Get("id"))
     if err != nil {
         // Create a formatter
+        resolver := errors.DefaultStatusResolver{}
         formatter := errors.MustNew(errors.WithRFC9457("https://api.example.com/problems"))
-        
-        // Format the error
-        response := formatter.Format(req, err)
-        
+
+        // Resolve the status, then format. The formatter does not choose it.
+        status := resolver.Resolve(err)
+        response := formatter.Format(req, status, err)
+
         // Write response (set headers before status)
         w.Header().Set("Content-Type", response.ContentType)
-        w.WriteHeader(response.Status)
+        w.WriteHeader(status)
         json.NewEncoder(w).Encode(response.Body)
         return
     }
@@ -87,7 +89,8 @@ RFC 9457 (formerly RFC 7807) provides a standardized way to represent errors in 
 
 ```go
 formatter := errors.MustNew(errors.WithRFC9457("https://api.example.com/problems"))
-response := formatter.Format(req, err)
+status := errors.DefaultStatusResolver{}.Resolve(err)
+response := formatter.Format(req, status, err)
 ```
 
 **Response format:**
@@ -110,80 +113,53 @@ response := formatter.Format(req, err)
 ```go
 formatter := &errors.RFC9457{
     BaseURL: "https://api.example.com/problems",
-    
-    // TypeResolver maps errors to problem type URIs
-    // If nil, uses ErrorCode interface or defaults to "about:blank"
+
+    // TypeResolver maps errors to problem type URIs.
+    // If nil, uses the ErrorCode interface or defaults to "about:blank".
+    // It does not choose the HTTP status.
     TypeResolver: func(err error) string {
-        // Custom type resolution logic
         return "https://api.example.com/problems/custom-type"
     },
-    
-    // StatusResolver determines HTTP status from error
-    // If nil, uses ErrorType interface or defaults to 500
-    StatusResolver: func(err error) int {
-        // Custom status resolution logic
-        return http.StatusBadRequest
-    },
-    
-    // ErrorIDGenerator generates unique IDs for error tracking
-    // If nil, uses default cryptographically secure random ID
+
+    // ErrorIDGenerator generates unique IDs for error tracking.
+    // If nil, uses the default random ID.
     ErrorIDGenerator: func() string {
-        // Custom error ID generation
-        return "custom-id-" + uuid.New().String()
+        return "custom-id-123"
     },
-    
-    // DisableErrorID disables automatic error ID generation
-    DisableErrorID: false, // Set to true to disable error IDs
+
+    // DisableErrorID disables automatic error ID generation.
+    DisableErrorID: false,
 }
 ```
 
-**Example with custom resolvers:**
+Resolve the HTTP status separately. A custom resolver can map domain sentinels and delegate unknown errors to `DefaultStatusResolver`:
 
 ```go
 import (
-    "errors"
+    stderrors "errors"
     "net/http"
-    "strings"
+
+    "rivaas.dev/errors"
 )
 
 var (
-    ErrNotFound      = errors.New("not found")
-    ErrUnauthorized  = errors.New("unauthorized")
-    ErrValidation    = errors.New("validation failed")
+    ErrNotFound     = stderrors.New("not found")
+    ErrUnauthorized = stderrors.New("unauthorized")
 )
 
-formatter := &errors.RFC9457{
-    BaseURL: "https://api.example.com/problems",
-    
-    StatusResolver: func(err error) int {
-        // Map specific errors to status codes
-        switch {
-        case errors.Is(err, ErrNotFound):
-            return http.StatusNotFound
-        case errors.Is(err, ErrUnauthorized):
-            return http.StatusUnauthorized
-        case errors.Is(err, ErrValidation):
-            return http.StatusBadRequest
-        default:
-            return http.StatusInternalServerError
-        }
-    },
-    
-    TypeResolver: func(err error) string {
-        // Map errors to problem type URIs
-        errMsg := strings.ToLower(err.Error())
-        switch {
-        case strings.Contains(errMsg, "not found"):
-            return "https://api.example.com/problems/not-found"
-        case strings.Contains(errMsg, "unauthorized"):
-            return "https://api.example.com/problems/unauthorized"
-        case strings.Contains(errMsg, "validation"):
-            return "https://api.example.com/problems/validation-error"
-        default:
-            return "about:blank"
-        }
-    },
-}
+resolver := errors.StatusResolverFunc(func(err error) int {
+    switch {
+    case stderrors.Is(err, ErrNotFound):
+        return http.StatusNotFound
+    case stderrors.Is(err, ErrUnauthorized):
+        return http.StatusUnauthorized
+    default:
+        return errors.DefaultStatusResolver{}.Resolve(err)
+    }
+})
+
+status := resolver.Resolve(err)
+response := formatter.Format(req, status, err)
 ```
 
 ### JSON:API
@@ -192,7 +168,8 @@ JSON:API compliant error responses. The formatter automatically generates unique
 
 ```go
 formatter := errors.MustNew(errors.WithJSONAPI())
-response := formatter.Format(req, err)
+status := errors.DefaultStatusResolver{}.Resolve(err)
+response := formatter.Format(req, status, err)
 ```
 
 **Response format:**
@@ -221,16 +198,7 @@ When errors implement `ErrorDetails` with field paths, they're automatically con
 - `"items.0.price"` → `"/data/attributes/items/0/price"`
 - `"user.name"` → `"/data/attributes/user/name"`
 
-**Customization:**
-
-```go
-formatter := &errors.JSONAPI{
-    StatusResolver: func(err error) int {
-        // Custom status resolution
-        return http.StatusBadRequest
-    },
-}
-```
+JSON:API does not choose the status. Pass the status from `StatusResolver` into `Format`.
 
 ### Simple JSON
 
@@ -238,7 +206,8 @@ Simple, straightforward JSON error responses. The `code` and `details` fields ar
 
 ```go
 formatter := errors.MustNew(errors.WithSimple())
-response := formatter.Format(req, err)
+status := errors.DefaultStatusResolver{}.Resolve(err)
+response := formatter.Format(req, status, err)
 ```
 
 **Response format:**
@@ -256,16 +225,7 @@ response := formatter.Format(req, err)
 - `code`: Only if error implements `ErrorCode` interface
 - `details`: Only if error implements `ErrorDetails` interface
 
-**Customization:**
-
-```go
-formatter := &errors.Simple{
-    StatusResolver: func(err error) int {
-        // Custom status resolution
-        return http.StatusBadRequest
-    },
-}
-```
+Simple does not choose the status. Pass the status from `StatusResolver` into `Format`. The JSON body has no status field.
 
 ## Domain Error Interfaces
 
@@ -331,7 +291,8 @@ formatters := map[string]errors.Formatter{
 // Select formatter based on Accept header
 accept := req.Header.Get("Accept")
 formatter := formatters[accept] // Add fallback logic as needed
-response := formatter.Format(req, err)
+status := errors.DefaultStatusResolver{}.Resolve(err)
+response := formatter.Format(req, status, err)
 ```
 
 ## Integration Examples
@@ -340,13 +301,13 @@ response := formatter.Format(req, err)
 
 ```go
 func errorHandler(w http.ResponseWriter, req *http.Request, err error) {
+    status := errors.DefaultStatusResolver{}.Resolve(err)
     formatter := errors.MustNew(errors.WithRFC9457("https://api.example.com/problems"))
-    response := formatter.Format(req, err)
-    
-    // Set headers before writing status
+    response := formatter.Format(req, status, err)
+
+    // Set headers before writing status. The caller owns the status.
     w.Header().Set("Content-Type", response.ContentType)
-    
-    // Set any additional headers if present
+
     if response.Headers != nil {
         for key, values := range response.Headers {
             for _, value := range values {
@@ -354,8 +315,8 @@ func errorHandler(w http.ResponseWriter, req *http.Request, err error) {
             }
         }
     }
-    
-    w.WriteHeader(response.Status)
+
+    w.WriteHeader(status)
     json.NewEncoder(w).Encode(response.Body)
 }
 ```
@@ -369,12 +330,12 @@ type MyContext struct {
 }
 
 func (c *MyContext) Error(err error) {
+    status := errors.DefaultStatusResolver{}.Resolve(err)
     formatter := errors.MustNew(errors.WithRFC9457("https://api.example.com/problems"))
-    response := formatter.Format(c.Request, err)
-    
-    // Set headers before status
+    response := formatter.Format(c.Request, status, err)
+
     c.Response.Header().Set("Content-Type", response.ContentType)
-    c.Response.WriteHeader(response.Status)
+    c.Response.WriteHeader(status)
     json.NewEncoder(c.Response).Encode(response.Body)
 }
 ```
@@ -388,17 +349,15 @@ type CustomFormatter struct {
     // Your configuration
 }
 
-func (f *CustomFormatter) Format(req *http.Request, err error) errors.Response {
-    // Your formatting logic
+func (f *CustomFormatter) Format(req *http.Request, status int, err error) errors.Response {
     headers := make(http.Header)
     headers.Set("X-Error-ID", generateID())
     headers.Set("X-Request-ID", req.Header.Get("X-Request-ID"))
-    
+
     return errors.Response{
-        Status:      http.StatusBadRequest,
         ContentType: "application/json",
-        Body:        map[string]string{"error": err.Error()},
-        Headers:     headers, // Optional: additional headers
+        Body:        map[string]string{"error": err.Error(), "status": http.StatusText(status)},
+        Headers:     headers,
     }
 }
 ```
@@ -407,20 +366,19 @@ func (f *CustomFormatter) Format(req *http.Request, err error) errors.Response {
 
 The `Response` struct returned by formatters contains:
 
-- **Status** (int): HTTP status code to return
 - **ContentType** (string): Content-Type header value
 - **Body** (any): Response body to be JSON-encoded
 - **Headers** (http.Header): Optional additional headers to set
 
-Example of using all fields:
+The HTTP status is not part of `Response`. The caller passes it to `Format` and writes it with `WriteHeader`.
+
+Example:
 
 ```go
-response := formatter.Format(req, err)
+status := errors.DefaultStatusResolver{}.Resolve(err)
+response := formatter.Format(req, status, err)
 
-// Set content type
 w.Header().Set("Content-Type", response.ContentType)
-
-// Set any additional headers
 if response.Headers != nil {
     for key, values := range response.Headers {
         for _, value := range values {
@@ -428,11 +386,17 @@ if response.Headers != nil {
         }
     }
 }
-
-// Write status and body
-w.WriteHeader(response.Status)
+w.WriteHeader(status)
 json.NewEncoder(w).Encode(response.Body)
 ```
+
+## Status resolution
+
+`DefaultStatusResolver` returns the status from the first error in the chain that implements `ErrorType`. `WithStatus` wraps an error so it implements that interface. Unknown errors and a nil error resolve to 500. The resolver returns a declared status unchanged, including codes outside the 4xx and 5xx ranges.
+
+This package does not validate that status, hide internal error text, or log the error. When you use the package without `rivaas.dev/app`, you own those steps.
+
+`WithStatusResolver` and `WithProblemStatusResolver` have been removed. Put status mapping in a `StatusResolver`, not on the formatter.
 
 ## Testing
 
