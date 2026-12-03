@@ -127,6 +127,7 @@
 
       gum="${pkgs.gum}/bin/gum"
       git="${pkgs.git}/bin/git"
+      svu="${pkgs.svu}/bin/svu"
 
       $gum style --foreground ${lib.colors.header} --bold --border rounded --padding "0 1" "Interactive Release"
       echo ""
@@ -141,23 +142,14 @@
       # Get GitHub repo URL for hyperlinks (convert SSH to HTTPS, strip .git)
       repo_url=$($git remote get-url origin 2>/dev/null | sed 's|ssh://git@github.com/|https://github.com/|' | sed 's|git@github.com:|https://github.com/|' | sed 's|\.git$||')
 
-      # Helper: bump semver version
-      bump_version() {
-        local version=$1 type=$2
-        local major minor patch
-        # Strip 'v' prefix if present
-        version="''${version#v}"
-        IFS='.' read -r major minor patch <<< "$version"
-        # Default to 0.0.0 if parsing fails
-        major=''${major:-0}
-        minor=''${minor:-0}
-        patch=''${patch:-0}
-        case "$type" in
-          major) echo "$((major + 1)).0.0" ;;
-          minor) echo "$major.$((minor + 1)).0" ;;
-          patch) echo "$major.$minor.$((patch + 1))" ;;
-          *) echo "$version" ;;
+      next_module_version() {
+        local mod=$1 kind=$2 raw
+        case "$kind" in
+          patch|minor|major) ;;
+          *) return 1 ;;
         esac
+        raw=$($svu "$kind" --tag.prefix "$mod/v" --tag.pattern "$mod/v*" 2>/dev/null) || return 1
+        printf '%s\n' "''${raw#"$mod/v"}"
       }
 
       # Shared helpers from lib
@@ -199,7 +191,7 @@
       fi
 
       # Display modules with unreleased changes as a table
-      $gum style --foreground ${lib.colors.info} "Modules with unreleased changes:"
+      $gum style --bold --foreground ${lib.colors.accent1} "Modules with unreleased changes"
       echo ""
 
       # Build table data (CSV format, filtered commit counts)
@@ -218,12 +210,7 @@ $mod,$version,$commit_count"
       echo "$table_data" | $gum table --print --border.foreground ${lib.colors.accent1}
       echo ""
 
-      selected=$($gum choose --no-limit --header "Select modules to release:" $modules_needing_release)
-
-      if [ -z "$selected" ]; then
-        $gum style --foreground ${lib.colors.info} "No modules selected"
-        exit 0
-      fi
+      selected=$($gum choose --no-limit --header "Select modules to release:" $modules_needing_release) || exit 1
 
       # Track created tags for later push
       created_tags=""
@@ -239,10 +226,19 @@ $mod,$version,$commit_count"
 
         $gum style --faint "Current version: v$current_version"
 
-        # Calculate next versions
-        next_patch=$(bump_version "$current_version" patch)
-        next_minor=$(bump_version "$current_version" minor)
-        next_major=$(bump_version "$current_version" major)
+        if [ -z "$latest_tag" ]; then
+          next_patch=0.0.1
+          next_minor=0.1.0
+          next_major=1.0.0
+        else
+          next_patch=$(next_module_version "$mod" patch) || next_patch=""
+          next_minor=$(next_module_version "$mod" minor) || next_minor=""
+          next_major=$(next_module_version "$mod" major) || next_major=""
+          if [ -z "$next_patch" ] || [ -z "$next_minor" ] || [ -z "$next_major" ]; then
+            $gum style --foreground ${lib.colors.error} "Could not calculate the next version for $mod"
+            continue
+          fi
+        fi
 
         # Let user choose version
         version_choice=$($gum choose --header "Select new version:" \

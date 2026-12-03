@@ -21,6 +21,7 @@ C_WARN=222
 C_INFO=250
 C_ACCENT1=153
 C_ACCENT4=229
+C_MUTED=245
 
 ui_gum() {
   if [ -n "${GUM:-}" ]; then
@@ -63,10 +64,54 @@ ui_ok() {
 }
 
 ui_header() {
-  if ui_gum style --foreground "$C_HEADER" --bold --border rounded --padding "0 1" "$*" >&2; then
+  if ui_gum style --foreground "$C_ACCENT1" --border-foreground "$C_ACCENT1" --bold --border rounded --padding "0 1" "$*" >&2; then
     return 0
   fi
   printf '== %s ==\n' "$*" >&2
+}
+
+# Lead line for the block that follows. The title uses the table border color.
+# The detail, when present, stays quiet.
+ui_section() {
+  local title="$1"
+  local detail="${2:-}"
+  if ! ui_gum style --bold --foreground "$C_ACCENT1" "$title" >&2; then
+    printf '%s\n' "$title" >&2
+    [ -n "$detail" ] && printf '%s\n' "$detail" >&2
+    return 0
+  fi
+  if [ -n "$detail" ]; then
+    ui_gum style --foreground "$C_MUTED" "$detail" >&2 || printf '%s\n' "$detail" >&2
+  fi
+}
+
+# Issue identity above the module choice. OPEN is mint. Any other state is muted.
+ui_issue_line() {
+  local issue="$1"
+  local state="$2"
+  local title="$3"
+  local state_color=$C_MUTED
+  local state_label left right
+  state_label=$(printf '%s' "$state" | tr '[:lower:]' '[:upper:]')
+  case "$state_label" in
+    OPEN) state_color=$C_SUCCESS ;;
+  esac
+  if ! left=$(ui_gum style --bold --foreground "$C_ACCENT1" "Issue #${issue}  "); then
+    printf 'Issue #%s  %s\n' "$issue" "$state_label" >&2
+    [ -n "$title" ] && printf '%s\n' "$title" >&2
+    return 0
+  fi
+  if ! right=$(ui_gum style --bold --foreground "$state_color" "$state_label"); then
+    printf 'Issue #%s  %s\n' "$issue" "$state_label" >&2
+    [ -n "$title" ] && printf '%s\n' "$title" >&2
+    return 0
+  fi
+  if ! ui_gum join "$left" "$right" >&2; then
+    printf 'Issue #%s  %s\n' "$issue" "$state_label" >&2
+  fi
+  if [ -n "$title" ]; then
+    ui_gum style --foreground "$C_MUTED" "$title" >&2 || printf '%s\n' "$title" >&2
+  fi
 }
 
 require_repo_root() {
@@ -655,6 +700,16 @@ write_worktree_manifest() {
   rm -f -- "$raw"
 }
 
+# Accept exit 0 and exit 1. This git exits 0 after writing a diff.
+# Exit 1 is the status some git versions use when the trees differ.
+# A status above 1 means git could not produce the diff.
+# The "||" records the status so set -e does not stop the script on exit 1.
+run_diff_tree() {
+  local rc=0
+  "$@" || rc=$?
+  [ "$rc" -le 1 ]
+}
+
 # Append outcome lines for the tree diff from $1 to $2.
 # A rename records the old path as absent and the new path as present.
 # The caller adds the reviewed base line and sorts.
@@ -662,13 +717,10 @@ append_tree_diff_manifest() {
   local from="$1"
   local to="$2"
   local dest="$3"
-  local meta path newpath newmode newoid status raw failed=0 rc
+  local meta path newpath newmode newoid status raw failed=0
   raw=$(mktemp)
   # -M keeps a rename's old path in the manifest. D followed by A hashes the same.
-  "$GIT" diff-tree -M -r --raw -z "$from" "$to" >"$raw"
-  rc=$?
-  # diff-tree returns 1 when the trees differ. That is a result, not a failure.
-  if [ "$rc" -gt 1 ]; then
+  if ! run_diff_tree "$GIT" diff-tree -M -r --raw -z "$from" "$to" >"$raw"; then
     rm -f -- "$raw"
     return 1
   fi
@@ -826,13 +878,10 @@ range_change_sha256() {
 diff_paths_z() {
   local from="$1"
   local to="$2"
-  local meta path newpath status raw failed=0 rc
+  local meta path newpath status raw failed=0
   raw=$(mktemp)
   # -M reports the old path and the new path, so both sides are scoped.
-  "$GIT" diff-tree -M -r --raw -z "$from" "$to" >"$raw"
-  rc=$?
-  # diff-tree returns 1 when the trees differ. That is a result, not a failure.
-  if [ "$rc" -gt 1 ]; then
+  if ! run_diff_tree "$GIT" diff-tree -M -r --raw -z "$from" "$to" >"$raw"; then
     rm -f -- "$raw"
     return 1
   fi

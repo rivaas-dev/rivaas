@@ -153,6 +153,7 @@ gum_choose() {
   local header="$1"
   shift
   [ "$#" -gt 0 ] || return 1
+  # Leave stderr on the terminal. Gum draws the chooser there.
   if : </dev/tty 2>/dev/null; then
     ui_gum choose --no-limit --header "$header" "$@" </dev/tty
   else
@@ -258,12 +259,21 @@ modules_with_changes() {
 }
 
 show_change_table() {
-  local unit staged unstaged untracked
-  printf 'Module\tStaged\tModified\tUntracked\n'
+  local unit staged unstaged untracked data row
+  local -a rows=()
+  data='Module,Staged,Modified,Untracked'
   while IFS= read -r unit; do
     [ -n "$unit" ] || continue
     read -r staged unstaged untracked <<<"$(count_changes "$unit")"
-    printf '%s\t%s\t%s\t%s\n' "$unit" "$staged" "$unstaged" "$untracked"
+    data="${data}"$'\n'"${unit},${staged},${unstaged},${untracked}"
+    rows+=("${unit}"$'\t'"${staged}"$'\t'"${unstaged}"$'\t'"${untracked}")
+  done
+  if printf '%s\n' "$data" | ui_gum table --print --border.foreground "$C_ACCENT1"; then
+    return 0
+  fi
+  printf 'Module\tStaged\tModified\tUntracked\n'
+  for row in "${rows[@]+"${rows[@]}"}"; do
+    printf '%s\n' "$row"
   done
 }
 
@@ -280,15 +290,21 @@ pick_modules() {
     done
     return 0
   fi
-  ui_info "Modules with uncommitted changes. Unselected modules stay in the worktree."
+  ui_section "Modules with uncommitted changes" "Unselected modules stay in the worktree."
+  printf '\n' >&2
   show_change_table <<<"$available" >&2
+  printf '\n' >&2
   local -a choices=()
   while IFS= read -r unit; do
     [ -n "$unit" ] || continue
     choices+=("$unit")
   done <<<"$available"
-  picked=$(gum_choose "Select the modules for this issue:" "${choices[@]}") || die "Selection cancelled. Nothing was changed."
-  [ -n "$picked" ] || die "No module selected. Nothing was changed."
+  if ! picked=$(gum_choose "Select the modules for this issue:" "${choices[@]}"); then
+    return 1
+  fi
+  if [ -z "$picked" ]; then
+    return 1
+  fi
   printf '%s\n' "$picked"
 }
 
@@ -714,9 +730,15 @@ commit_matches_paths() {
   local unit="$1"
   local sha="$2"
   local expected_file="$3"
-  local got file scope parent
+  local got file scope parent rc=0
   got=$(mktemp)
-  "$GIT" diff-tree --no-commit-id --name-only -z -r "$sha" | sort -zu >"$got"
+  # Exit 1 means the commit changes files. sort still receives that diff.
+  "$GIT" diff-tree --no-commit-id --name-only -z -r "$sha" | sort -zu >"$got" || rc=$?
+  if [ "$rc" -gt 1 ]; then
+    ui_error "Could not list the paths in commit ${sha}."
+    rm -f -- "$got"
+    return 1
+  fi
   if ! cmp -s -- "$expected_file" "$got"; then
     ui_error "Commit ${sha} does not contain the selected ${unit} changes."
     rm -f -- "$got"
@@ -1162,10 +1184,11 @@ show_plan() {
   shift 6
   local unit
   ui_header "Contribution for #${issue}"
+  printf '\n' >&2
   ui_info "Issue: ${issue_title}"
   ui_info "Branch: ${branch}"
   ui_info "Pull request title: ${title}"
-  ui_info "Modules and commits:"
+  ui_section "Modules and commits"
   for unit in "$@"; do
     printf '%s\n' "  ${unit}" >&2
   done
@@ -1175,7 +1198,7 @@ show_plan() {
     ui_info "No other dirty module is left out."
   fi
   ui_info "Planned operations: create or resume the branch, commit each selected module, check the branch, push it, and open one pull request."
-  ui_info "Pull request body:"
+  ui_section "Pull request body"
   printf '%s\n' "$body" >&2
 }
 
@@ -1252,13 +1275,16 @@ cmd_create() {
   issue_body=$(printf '%s' "$issue_json" | "$JQ" -r '.body // empty')
   issue_state_name=$(printf '%s' "$issue_json" | "$JQ" -r '.state // empty')
   [ -n "$issue_title" ] || die "Issue #${issue} has no title. Nothing was changed."
-  ui_info "Issue #${issue} is ${issue_state_name}: ${issue_title}"
+  ui_header "Create pull request"
+  printf '\n' >&2
+  ui_issue_line "$issue" "$issue_state_name" "$issue_title"
+  printf '\n' >&2
 
   if [ -n "$existing" ]; then
     ui_info "Resuming ${saved_branch}. Recorded commits stay as they are."
     while IFS= read -r unit; do
       [ -n "$unit" ] || continue
-      ui_info "Commit message for ${unit}:"
+      ui_section "Commit message for ${unit}"
       printf '%s' "$existing" | "$JQ" -r --arg unit "$unit" '.messages[$unit] // empty' >&2
     done < <(printf '%s' "$existing" | "$JQ" -r '.modules[]')
     show_plan "$issue" "$issue_title" "$saved_branch" \
@@ -1277,14 +1303,14 @@ cmd_create() {
   local available picked
   available=$(modules_with_changes)
   [ -n "$available" ] || die "No module has uncommitted changes. Nothing was changed."
-  picked=$(pick_modules "$available") || die "No module selected. Nothing was changed."
+  picked=$(pick_modules "$available") || exit 1
   local -a selected=()
   local unit
   while IFS= read -r unit; do
     [ -n "$unit" ] || continue
     selected+=("$unit")
   done <<<"$picked"
-  [ "${#selected[@]}" -gt 0 ] || die "No module selected. Nothing was changed."
+  [ "${#selected[@]}" -gt 0 ] || die "No modules selected. Nothing was changed."
   if ! block_cross_renames "${selected[@]}"; then
     die "Nothing was changed."
   fi
@@ -1387,7 +1413,7 @@ cmd_create() {
     die "The pull request text does not pass policy. Nothing was changed."
   fi
   for unit in "${ordered[@]}"; do
-    ui_info "Commit message for ${unit}:"
+    ui_section "Commit message for ${unit}"
     printf '%s\n' "${MESSAGES[$unit]}" >&2
   done
   left=""
@@ -1474,7 +1500,7 @@ cmd_status() {
   fi
   raw=$("$JQ" -c --arg id "$issue" '.issues[$id] // empty' "$file")
   [ -n "$raw" ] || die "Issue #${issue} has no local contribution."
-  ui_info "Issue #${issue}"
+  ui_section "Issue #${issue}"
   ui_info "Phase: $(printf '%s' "$raw" | "$JQ" -r '.phase // ""')"
   ui_info "Branch: $(printf '%s' "$raw" | "$JQ" -r '.branch // ""')"
   ui_info "Pull request: $(printf '%s' "$raw" | "$JQ" -r '.pr_url // "not opened"')"

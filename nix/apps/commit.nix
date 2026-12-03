@@ -175,7 +175,8 @@ in
       fi
 
       # Display modules with changes as a table
-      $gum style --foreground ${lib.colors.info} "Modules with uncommitted changes:"
+      $gum style --bold --foreground ${lib.colors.accent1} "Modules with uncommitted changes"
+      $gum style --foreground ${lib.colors.muted} "Unselected modules stay in the worktree."
       echo ""
 
       table_data="Module,Staged,Modified,Untracked"
@@ -195,12 +196,7 @@ in
           exit 1
         fi
       else
-      selected=$(echo "$modules_with_changes" | $gum choose --no-limit --header "Select modules to commit:")
-      fi
-      
-      if [ -z "$selected" ]; then
-        $gum style --foreground ${lib.colors.info} "No modules selected"
-        exit 0
+      selected=$(echo "$modules_with_changes" | $gum choose --no-limit --header "Select modules to commit:") || exit 1
       fi
       fi
 
@@ -225,7 +221,7 @@ in
 
         # Paths come from module ownership. Examples and benchmarks belong to
         # the parent. An independent nested module stays in its own commit.
-        $gum style --foreground ${lib.colors.info} "Changed files:"
+        $gum style --bold --foreground ${lib.colors.accent1} "Changed files"
         mapfile -d ''' change_paths < <(list_module_paths "$mod")
         if [ ''${#change_paths[@]} -eq 0 ]; then
           $gum style --foreground ${lib.colors.info} "No files to commit in $display_name"

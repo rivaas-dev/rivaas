@@ -27,6 +27,7 @@ pkgs.mkShell {
     yq            # YAML processing
     curl          # HTTP client
     gum           # Glamorous shell scripts (charmbracelet/gum)
+    svu           # Semantic version bumps for module tags
 
     # AI-powered tool for generating commit messages
     cursor-cli
