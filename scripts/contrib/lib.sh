@@ -506,6 +506,52 @@ commit_paths() {
   "$GIT" commit -F "$msgfile" --only -- "$@"
 }
 
+# Write the complete worktree diff for one module. No byte cap.
+# Tracked paths use git diff, which exits 0 when the diff is readable.
+# An untracked path uses git diff --no-index, which exits 1 when the files differ.
+# Exit codes above 1 are failures. Sensitive paths are named and not copied in.
+write_module_diff() {
+  local dest="$1"
+  local unit="$2"
+  local kind path old status
+  local -a tracked=() untracked=() show=()
+  : >"$dest" || return 1
+  while IFS= read -r -d '' kind && IFS= read -r -d '' path && IFS= read -r -d '' old; do
+    case "$kind" in
+      untracked) untracked+=("$path") ;;
+      renamed)
+        [ -n "$old" ] && tracked+=("$old")
+        tracked+=("$path")
+        ;;
+      unmerged|skip) ;;
+      *) tracked+=("$path") ;;
+    esac
+  done < <(list_module_changes "$unit")
+  for path in ${tracked[@]+"${tracked[@]}"}; do
+    if declare -F sensitive_path >/dev/null 2>&1 && sensitive_path "$path"; then
+      printf 'Sensitive file omitted from the diff: %s\n' "$path" >>"$dest"
+      continue
+    fi
+    show+=("$path")
+  done
+  if [ "${#show[@]}" -gt 0 ]; then
+    "$GIT" diff HEAD -- "${show[@]}" >>"$dest" || return 1
+  fi
+  local u
+  for u in ${untracked[@]+"${untracked[@]}"}; do
+    if declare -F sensitive_path >/dev/null 2>&1 && sensitive_path "$u"; then
+      printf 'Sensitive file omitted from the diff: %s\n' "$u" >>"$dest"
+      continue
+    fi
+    "$GIT" diff --no-index -- /dev/null "$u" >>"$dest"
+    status=$?
+    if [ "$status" -gt 1 ]; then
+      return 1
+    fi
+  done
+  return 0
+}
+
 module_diff_text() {
   local unit="$1"
   local limit="${2:-20000}"
@@ -963,52 +1009,92 @@ prose_has_em_dash() {
   '
 }
 
-# Print Breaking Changes text with HTML comments and top-level TIP alerts removed.
-breaking_prose() {
-  awk '
-    $0 == "## Breaking Changes" { grab = 1; next }
-    grab && /^## / { exit }
-    grab { print }
-  ' | strip_html_comments | awk '
-    /^>[[:space:]]*\[!TIP\]/ { skip = 1; next }
-    skip && /^>/ { next }
-    skip { skip = 0 }
-    { print }
-  '
-}
-
-# Report structural problems in GitHub TIP alerts. One word per problem.
-# empty, nested, repeated-label, missing-label, mkdocs.
-tip_alert_problems() {
-  awk '
-    function flush() {
+# Structural problems in the Breaking Changes section, one per line.
+# The first argument is a file with one affected module name per line.
+# The section text is read from stdin, after HTML comments are removed.
+# Codes: empty, not-a-list, none-mixed, unknown-module, duplicate-module,
+# ungrouped, headings-only, alert-without-breaks, duplicate-alert,
+# empty-alert, repeated-label, missing-label, nested, mkdocs.
+# A TIP alert outside this section is ignored. The caller strips comments.
+breaking_structure_problems() {
+  local modules_file="$1"
+  awk -v modules_file="$modules_file" '
+    function load_modules() {
+      nmodules = 0
+      while ((getline line < modules_file) > 0) {
+        if (line == "") continue
+        allowed[line] = 1
+        nmodules++
+      }
+      close(modules_file)
+    }
+    function flush_alert(   key, prior) {
       if (!in_alert) return
       if (migration == 0) print "missing-label"
       else if (migration > 1) print "repeated-label"
-      if (content == "") print "empty"
+      if (content == "") print "empty-alert"
+      key = (current == "" ? "(root)" : current)
+      if (alerts[key] >= 1) print "duplicate-alert"
+      alerts[key]++
+      prior = (current == "" ? root_bullets : bullets[current])
+      if (prior + 0 == 0) print "alert-without-breaks"
+      if (nmodules > 1 && current == "") print "ungrouped"
+      seen_alert = 1
       in_alert = 0
       migration = 0
       content = ""
     }
-    /^[[:space:]]+>[[:space:]]*\[!TIP\]/ { print "nested"; next }
-    /^-[[:space:]].*\[!TIP\]/ { print "nested"; next }
-    tolower($0) ~ /^!!![[:space:]]+(tip|info|note|warning)([[:space:]]|$)/ { print "mkdocs"; next }
-    /^>[[:space:]]*\[!TIP\][[:space:]]*$/ {
-      flush()
-      in_alert = 1
-      next
+    function heading_name(line,   s) {
+      s = line
+      sub(/^###[[:space:]]+/, "", s)
+      sub(/[[:space:]]+$/, "", s)
+      if (s ~ /^`.*`$/) s = substr(s, 2, length(s) - 2)
+      return s
     }
+    BEGIN { load_modules() }
+    $0 == "## Breaking Changes" { grab = 1; next }
+    grab && /^## / { exit }
+    !grab { next }
+    /^```/ { fence = !fence; next }
+    fence { next }
     in_alert && /^>/ {
       line = substr($0, 2)
       sub(/^[[:space:]]+/, "", line)
-      if (line ~ /^\*\*Migration\*\*[[:space:]]*$/) {
-        migration++
-        next
-      }
-      if (line != "") content = content line
+      if (line ~ /^\*\*Migration\*\*[[:space:]]*$/) migration++
+      else if (line != "") content = content line
       next
     }
-    in_alert { flush() }
-    END { flush() }
+    in_alert { flush_alert() }
+    /^[[:space:]]+>[[:space:]]*\[!TIP\]/ { print "nested"; next }
+    /^-[[:space:]].*\[!TIP\]/ { print "nested"; next }
+    tolower($0) ~ /^!!![[:space:]]+(tip|info|note|warning)([[:space:]]|$)/ { print "mkdocs"; next }
+    /^>[[:space:]]*\[!TIP\][[:space:]]*$/ { in_alert = 1; next }
+    /^###[[:space:]]+/ {
+      name = heading_name($0)
+      seen_heading = 1
+      if (allowed[name] != 1) print "unknown-module\t" name
+      if (seen_name[name] == 1) print "duplicate-module\t" name
+      seen_name[name] = 1
+      current = name
+      next
+    }
+    /^[-*][[:space:]]/ {
+      seen_bullet = 1
+      if (current == "") {
+        root_bullets++
+        if (nmodules > 1) print "ungrouped"
+      } else bullets[current]++
+      next
+    }
+    /^None\.[[:space:]]*$/ { seen_none = 1; next }
+    /^[[:space:]]*$/ { next }
+    { seen_other = 1; if (nmodules > 1 && current == "") print "ungrouped" }
+    END {
+      flush_alert()
+      for (name in seen_name) if (bullets[name] + 0 == 0) print "headings-only\t" name
+      if (seen_none && (seen_bullet || seen_heading || seen_alert || seen_other)) print "none-mixed"
+      else if (!seen_none && !seen_bullet && !seen_other && !seen_heading && !seen_alert) print "empty"
+      else if (!seen_none && !seen_bullet) print "not-a-list"
+    }
   '
 }

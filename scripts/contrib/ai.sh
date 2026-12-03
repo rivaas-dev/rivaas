@@ -76,6 +76,25 @@ cursor_agent_ensure_login() {
   cursor_agent_status
 }
 
+# Ask mode receives the prompt as one argument. A prompt that does not fit
+# is rejected. The diff is not trimmed to make it fit.
+prompt_fits_argument() {
+  local file="$1"
+  local max size env_size
+  max=$(getconf ARG_MAX 2>/dev/null || printf '%s' 2097152)
+  size=$(wc -c <"$file" | tr -d ' ')
+  if [ -r /proc/self/environ ]; then
+    env_size=$(wc -c </proc/self/environ | tr -d ' ')
+  else
+    env_size=0
+  fi
+  if [ $((size + env_size + 8192)) -ge "$max" ]; then
+    AI_ERROR="The prompt is ${size} bytes and does not fit in one Cursor Agent argument. The diff was not shortened, and no contribution was created."
+    return 1
+  fi
+  return 0
+}
+
 # Run a redacted prompt in ask mode. Ask mode does not write files.
 # The process working directory is temporary. --workspace is this repository
 # when one is available, so Cursor applies the trust decision already made for
@@ -95,6 +114,10 @@ cursor_agent_text() {
   prompt=$(mktemp)
   cp -- "$prompt_file" "$prompt"
   ai_redact_file "$prompt"
+  if ! prompt_fits_argument "$prompt"; then
+    rm -f -- "$prompt"
+    return 1
+  fi
   work=$(mktemp -d)
   workspace=$("${GIT:-git}" rev-parse --show-toplevel 2>/dev/null || true)
   [ -n "$workspace" ] || workspace=$work

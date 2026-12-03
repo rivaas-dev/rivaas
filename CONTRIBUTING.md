@@ -230,7 +230,7 @@ The sections are:
   > Resolve the HTTP status before calling `Format(req, status, err)`.
   ```
 
-  Several instructions are bullets inside that same alert. Name the API in each instruction. Do not add an empty alert, and do not put the alert inside a bullet. If nothing breaks, write `None.`
+  Several instructions are bullets inside that same alert. Name the API in each instruction. Do not add an empty alert, and do not put the alert inside a bullet. A module gets at most one alert, and only after its bullets. A module with no break needs no heading. If nothing breaks, write `None.` and nothing else in that section.
 - **Dependencies.** `None` unless this pull request waits on another pull request. A module tag is not required here.
 - **Testing.** What was run, and what happened. If nothing was run, write `Tests were not run.` Do not check the tests item unless the tests were run.
 - **Checklist.** Check an item only when it is true.
@@ -288,9 +288,11 @@ PR Policy fails the check when:
 - **Summary** is empty
 - **Related Issue** has no issue number and is not `No related issue (maintenance).`
 - **Modules** does not match the changed files
-- **Breaking Changes** is empty, or it is neither a bullet list nor `None.`
-- a migration alert is empty, nested under a bullet, or repeats its heading
+- **Breaking Changes** is empty, mixes `None.` with a break or a migration alert, or leaves a multi-module change ungrouped
+- a migration alert is empty, nested, repeated for one module, or placed before that module's bullets
 - a commit changes more than one module
+
+`nix run .#pr -- create` runs these body and file checks before it creates a branch. The commit check runs after the commits exist and before the push.
 
 The policy job passes the pull request base and head commits from the GitHub event. It checks those commits, not GitHub's synthetic merge commit. It does not run the pull request's tests or scripts. Lint, unit tests, integration tests, and the race detector stay separate required checks.
 

@@ -13,14 +13,18 @@ usage() {
 Usage: pr-policy.sh --title TITLE --body-file FILE --files-file FILE [options]
 
 Options:
-  --draft true|false     Pull request is a draft (default false)
-  --repo-root DIR        Repository root used to discover module scopes
-  --offline              Accepted for compatibility. This check does not call gh.
+  --draft true|false       Pull request is a draft (default false)
+  --repo-root DIR          Repository root used to discover module scopes
+  --offline                Accepted for compatibility. This check does not call gh.
+  --metadata-only          Check the title, body, and selected files. Skip commits.
+  --issue NUMBER           Require Refs or Closes for this issue.
+  --closes true|false      With --issue, true requires Closes and false requires Refs.
+  --unrun-tests true|false Require "Tests were not run." and an unchecked tests item.
 
 The commit check reads git history when POLICY_BASE_SHA or GITHUB_BASE_REF
 is available. POLICY_HEAD_SHA selects the pull request head. Without it, the
 check uses HEAD. Merge commits are skipped. A remaining commit must stay in
-one module.
+one module. --metadata-only skips that check.
 EOF
 }
 
@@ -29,6 +33,10 @@ BODY_FILE=""
 FILES_FILE=""
 DRAFT=false
 REPO_ROOT="."
+METADATA_ONLY=false
+EXPECT_ISSUE=""
+EXPECT_CLOSES=false
+UNRUN_TESTS=false
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -38,6 +46,10 @@ while [ "$#" -gt 0 ]; do
     --draft) DRAFT="${2:-false}"; shift 2 ;;
     --repo-root) REPO_ROOT="${2:-.}"; shift 2 ;;
     --offline) shift ;;
+    --metadata-only) METADATA_ONLY=true; shift ;;
+    --issue) EXPECT_ISSUE="${2:-}"; shift 2 ;;
+    --closes) EXPECT_CLOSES="${2:-false}"; shift 2 ;;
+    --unrun-tests) UNRUN_TESTS="${2:-false}"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) printf 'unknown argument: %s\n' "$1" >&2; usage >&2; exit 2 ;;
   esac
@@ -76,6 +88,20 @@ case "$DRAFT" in
   true|false) ;;
   *)
     printf 'draft must be true or false\n' >&2
+    exit 2
+    ;;
+esac
+case "$EXPECT_CLOSES" in
+  true|false) ;;
+  *)
+    printf 'closes must be true or false\n' >&2
+    exit 2
+    ;;
+esac
+case "$UNRUN_TESTS" in
+  true|false) ;;
+  *)
+    printf 'unrun-tests must be true or false\n' >&2
     exit 2
     ;;
 esac
@@ -221,15 +247,106 @@ visible_body=$(strip_html_comments <"$BODY_FILE")
 if printf '%s\n' "$visible_body" | prose_has_em_dash; then
   policy_error "The pull request body contains an em dash outside a code block. Use a period, a comma, a colon, or parentheses."
 fi
+if grep -Fq 'rivaas-scope:' "$BODY_FILE"; then
+  policy_error "The pull request body contains a scope marker."
+fi
 
+template="$REPO_ROOT/.github/pull_request_template.md"
+if [ -f "$template" ]; then
+  while IFS= read -r heading; do
+    [ -n "$heading" ] || continue
+    if ! grep -Fxq -- "$heading" "$BODY_FILE"; then
+      policy_error "The pull request body is missing the heading \"${heading}\"."
+    fi
+  done < <(grep -E '^#{1,3} ' "$template" || true)
+  while IFS= read -r item; do
+    [ -n "$item" ] || continue
+    text=${item#- \[[xX ]\]}
+    if [ "$UNRUN_TESTS" = true ] && printf '%s\n' "$text" | grep -qi 'tests pass'; then
+      if ! grep -Fq -- "- [ ]${text}" "$BODY_FILE"; then
+        policy_error "The tests checklist item stays unchecked because tests were not run."
+      fi
+      continue
+    fi
+    if ! grep -Fq -- "- [ ]${text}" "$BODY_FILE" \
+      && ! grep -Fq -- "- [x]${text}" "$BODY_FILE" \
+      && ! grep -Fq -- "- [X]${text}" "$BODY_FILE"; then
+      policy_error "A checklist item is missing: ${item}"
+    fi
+  done < <(grep -E '^- \[[ xX]\]' "$template" || true)
+fi
+
+testing=$(printf '%s\n' "$visible_body" | awk '
+  $0 == "## Testing" { grab = 1; next }
+  grab && /^## / { exit }
+  grab { print }
+')
+testing_flat=$(printf '%s\n' "$testing" | tr -d '[:space:]')
+if [ -z "$testing_flat" ]; then
+  policy_error "Testing is empty. Say what was run, or write \"Tests were not run.\""
+elif [ "$UNRUN_TESTS" = true ]; then
+  case "$testing" in
+    *"Tests were not run."*) ;;
+    *) policy_error "The testing section must say \"Tests were not run.\"" ;;
+  esac
+  if printf '%s\n' "$testing" | grep -Eqi 'all tests passed|tests passed|ci passed|coverage is'; then
+    policy_error "The testing section reports a result that was not run."
+  fi
+fi
+
+if [ -n "$EXPECT_ISSUE" ]; then
+  if [ "$EXPECT_CLOSES" = true ]; then
+    ref_line="Closes #${EXPECT_ISSUE}"
+  else
+    ref_line="Refs #${EXPECT_ISSUE}"
+  fi
+  if ! grep -Fxq -- "$ref_line" "$BODY_FILE"; then
+    policy_error "The related issue line is not ${ref_line}."
+  fi
+  if grep -Fvx -- "$ref_line" "$BODY_FILE" | grep -Eqi '(fixes|closes|resolves) #[0-9]+'; then
+    policy_error "The body closes an issue that was not confirmed."
+  fi
+fi
+
+modules_file=$(mktemp)
+for _s in "${!scopes_hit[@]}"; do
+  printf '%s\n' "$_s"
+done >"$modules_file"
 while IFS= read -r problem; do
   [ -n "$problem" ] || continue
-  case "$problem" in
+  code=${problem%%$'\t'*}
+  detail=${problem#*$'\t'}
+  [ "$detail" = "$problem" ] && detail=""
+  case "$code" in
     empty)
-      policy_error "A migration alert has no guidance. Remove the alert, or write the migration."
+      policy_error "Breaking Changes is empty. Describe each break, say what is still uncertain, or write \"None.\""
       ;;
-    nested)
-      policy_error "A migration alert is nested in a list. Place the alert after that module's bullets."
+    not-a-list)
+      policy_error "Breaking Changes needs one bullet per break, or the line \"None.\" Headings and alerts do not replace that description."
+      ;;
+    none-mixed)
+      policy_error "None. cannot appear with breaking-change bullets, module headings, or a migration alert."
+      ;;
+    unknown-module)
+      policy_error "Breaking Changes names \"${detail}\", which is not one of the changed modules."
+      ;;
+    duplicate-module)
+      policy_error "Breaking Changes repeats the module \"${detail}\"."
+      ;;
+    ungrouped)
+      policy_error "A pull request that changes more than one module must put each breaking change under that module's heading."
+      ;;
+    headings-only)
+      policy_error "Breaking Changes has a heading for \"${detail}\" and no bullet under it."
+      ;;
+    alert-without-breaks)
+      policy_error "A migration alert must follow that module's breaking-change bullets."
+      ;;
+    duplicate-alert)
+      policy_error "A module has more than one migration alert. Use one alert after that module's bullets."
+      ;;
+    empty-alert)
+      policy_error "A migration alert has no guidance. Remove the alert, or write the migration."
       ;;
     repeated-label)
       policy_error "A migration alert repeats the Migration heading. Use one heading, and put extra steps in one bullet list."
@@ -237,24 +354,18 @@ while IFS= read -r problem; do
     missing-label)
       policy_error "A migration alert needs one **Migration** heading."
       ;;
+    nested)
+      policy_error "A migration alert is nested in a list. Place the alert after that module's bullets."
+      ;;
     mkdocs)
       policy_error "Use a GitHub alert (> [!TIP]) for migration guidance. MkDocs admonition syntax is not accepted."
       ;;
     *)
-      policy_error "The migration alert is not valid (${problem})."
+      policy_error "Breaking Changes is not valid (${code})."
       ;;
   esac
-done < <(printf '%s\n' "$visible_body" | tip_alert_problems)
-
-breaking=$(printf '%s\n' "$visible_body" | breaking_prose)
-breaking_flat=$(printf '%s\n' "$breaking" | tr -d '[:space:]')
-if [ -z "$breaking_flat" ]; then
-  policy_error "Breaking Changes is empty. Describe each break, say what is still uncertain, or write \"None.\" HTML comments and alert markers do not count."
-elif ! printf '%s\n' "$breaking" | grep -Eq '^[-*] '; then
-  if ! printf '%s\n' "$breaking" | grep -Eq '^None\.[[:space:]]*$'; then
-    policy_error "Breaking Changes needs one bullet per break, or the line \"None.\" An alert does not replace that description."
-  fi
-fi
+done < <(printf '%s\n' "$visible_body" | breaking_structure_problems "$modules_file")
+rm -f -- "$modules_file"
 
 depends=$(field_value "Depends on")
 depends=$(printf '%s' "$depends" | sed 's/[[:space:]]*$//')
@@ -275,6 +386,9 @@ fi
 # merge, so the commit walk must not use that merge as the contribution.
 check_commit_modules() {
   local base="" tip="HEAD" commit parents parent file scope scopes n saw=0
+  if [ "$METADATA_ONLY" = true ]; then
+    return 0
+  fi
   if [ -n "${GITHUB_ACTIONS:-}" ] && { [ -z "${POLICY_BASE_SHA:-}" ] || [ -z "${POLICY_HEAD_SHA:-}" ]; }; then
     policy_error "GitHub Actions did not provide POLICY_BASE_SHA and POLICY_HEAD_SHA."
     return

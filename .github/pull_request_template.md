@@ -66,8 +66,15 @@ If nothing breaks, write exactly:
 
 None.
 
+None. has to be the only text in this section. Do not add a bullet,
+a module heading, or a migration alert beside it.
 Write None. only after the diff shows that callers stay compatible.
-If the diff does not settle that, say what is still uncertain.
+If the diff does not settle that, say what is still uncertain in a bullet.
+Do not turn that uncertainty into None.
+
+When this pull request changes more than one module, put every bullet
+under that module's heading. A module with no break needs no heading.
+Use at most one migration alert, after that module's bullets.
 -->
 
 ## Dependencies
