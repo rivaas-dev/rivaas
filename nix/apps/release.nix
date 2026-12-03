@@ -245,12 +245,8 @@ $mod,$version,$commit_count"
           "v$next_patch (patch)" \
           "v$next_minor (minor)" \
           "v$next_major (major)" \
-          "custom")
-
-        if [ -z "$version_choice" ]; then
-          $gum style --foreground ${lib.colors.info} "Skipping $mod"
-          continue
-        fi
+          "custom") || continue
+        [ -n "$version_choice" ] || continue
 
         # Parse version choice
         case "$version_choice" in

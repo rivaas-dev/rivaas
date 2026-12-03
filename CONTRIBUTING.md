@@ -230,7 +230,7 @@ The sections are:
   > Resolve the HTTP status before calling `Format(req, status, err)`.
   ```
 
-  Several instructions are bullets inside that same alert. Name the API in each instruction. Do not add an empty alert, and do not put the alert inside a bullet. A module gets at most one alert, and only after its bullets. Do not add another break after that alert. A module with no break needs no heading. If nothing breaks, write `None.` and nothing else in that section.
+  Several instructions are bullets inside that same alert. Name the API in each instruction. Each alert contains only the steps for that module. Do not add an empty alert, and do not put the alert inside a bullet. A module gets at most one alert, and only after its bullets. Do not add another break after that alert. A module with no break needs no heading. If nothing breaks, write `None.` and nothing else in that section.
 - **Dependencies.** `None` unless this pull request waits on another pull request. A module tag is not required here.
 - **Testing.** What was run, and what happened. If nothing was run, write `Tests were not run.` Do not check the tests item unless the tests were run.
 - **Checklist.** Check an item only when it is true.

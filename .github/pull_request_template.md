@@ -47,13 +47,23 @@ Use inline code for functions, methods, types, fields, options, and config value
 Describe source changes and observable behavior. An internal rewrite is not
 breaking unless a caller can notice it.
 
-When a caller must do something, add one GitHub TIP alert after that module's
-bullets. Keep the alert outside the list:
+Work through one module at a time. Finish that module's bullets and its
+migration before you start the next module.
+
+When a caller must do something, add one GitHub TIP alert immediately after
+that module's bullets. Keep the alert outside the list:
 
 > [!TIP]
 > **Migration**
 >
 > Describe the required migration.
+
+The alert contains only steps for the module in the heading above it.
+Do not combine steps from different modules. Do not put contribution-wide
+steps under the last module. If one migration touches more than one module,
+write each module's own responsibility in that module's alert.
+Use at most one Migration alert for a module. Omit the alert when that
+module needs no caller action. Do not invent a step.
 
 One instruction is a short paragraph. Several instructions are bullets inside
 the same alert. Name the API or behavior in each instruction.
@@ -61,6 +71,27 @@ Use one Migration heading. Do not nest the alert under a bullet.
 Do not add an alert that has no guidance.
 Do not use MkDocs admonitions such as "!!! tip".
 Do not use an em dash.
+
+Example of two modules. Each alert stays with its own module. This example
+is guidance and must not be copied into the pull request:
+
+### `alpha`
+
+- `DoWork` now requires a context.
+
+> [!TIP]
+> **Migration**
+>
+> - Pass a context to `DoWork`.
+
+### `beta`
+
+- The default timeout is now 5 seconds.
+
+> [!TIP]
+> **Migration**
+>
+> - Set the timeout explicitly when the old default was required.
 
 If nothing breaks, write exactly:
 

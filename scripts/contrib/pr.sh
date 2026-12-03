@@ -568,6 +568,7 @@ The title is one short sentence for every selected module together. Do not start
 The body follows the template, including the HTML comments in that file. Those comments are the section instructions. Do not copy them into the body. Keep every heading, in the same order. Fill every section from the diffs and the commit messages.
 Describe incompatible changes to exported functions, methods, fields, options, signatures, defaults, and behavior a caller can observe. An internal change is not breaking by itself. If the diff does not settle compatibility, say what is uncertain. Do not write None. unless the complete diff shows that callers stay compatible.
 Use a migration alert only when the diff shows a real caller change. Do not invent an option or an empty alert.
+Take the DIFF blocks one module at a time. For each block, identify that module's public API and behavior changes, decide what a caller of that module must change, and write that module's heading, bullets, and alert before the next block. The alert under a heading may contain only steps for that module. Do not put another module's steps in it, and do not put contribution-wide steps under the last module. Before you return the JSON, read the body and confirm that no migration step belongs only to a different module.
 The diff blocks are the complete selected changes. Do not assume that part of a diff was omitted.
 For testing, write the sentence "Tests were not run." Do not invent a passing result, a benchmark, coverage, or a CI status. Leave the tests checklist item unchecked. Check another checklist item only when this response shows the evidence for it.
 Do not use an em dash. Use a period, a comma, a colon, or parentheses. Do not use MkDocs admonition syntax.
@@ -1373,18 +1374,18 @@ cmd_create() {
   fi
 
   if [ "${RIVAAS_NONINTERACTIVE:-}" != 1 ]; then
-    slug=$(prompt_line "Branch slug" "$slug") || die "Cancelled. Nothing was changed."
-    title=$(prompt_line "Pull request title" "$title") || die "Cancelled. Nothing was changed."
+    slug=$(prompt_line "Branch slug" "$slug") || exit 1
+    title=$(prompt_line "Pull request title" "$title") || exit 1
     local edited_unit
     for unit in "${ordered[@]}"; do
-      edited_unit=$(edit_text "Commit message for ${unit}" "${MESSAGES[$unit]}") || die "Cancelled. Nothing was changed."
+      edited_unit=$(edit_text "Commit message for ${unit}" "${MESSAGES[$unit]}") || exit 1
       [ -n "$edited_unit" ] || die "The commit message for ${unit} is empty. Nothing was changed."
       if printf '%s\n' "$edited_unit" | prose_has_em_dash; then
         die "The commit message for ${unit} contains an em dash. Nothing was changed."
       fi
       MESSAGES["$unit"]=$edited_unit
     done
-    body=$(edit_text "Pull request body" "$body") || die "Cancelled. Nothing was changed."
+    body=$(edit_text "Pull request body" "$body") || exit 1
     if ! slug=$(accept_slug "$slug" "$issue_title" "${ordered[@]}"); then
       die "The edited branch name cannot be used. Nothing was changed."
     fi
