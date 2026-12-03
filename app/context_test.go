@@ -453,7 +453,9 @@ func TestContext_Fail_withNilApp_doesNotPanic(t *testing.T) {
 
 	assert.True(t, c.IsAborted())
 	assert.Equal(t, http.StatusInternalServerError, rec.Code)
-	assert.Contains(t, rec.Header().Get("Content-Type"), "application/json")
+	assert.Contains(t, rec.Header().Get("Content-Type"), "application/problem+json")
+	assert.NotContains(t, rec.Body.String(), "test error")
+	assert.Contains(t, rec.Body.String(), "Internal Server Error")
 	assert.Greater(t, rec.Body.Len(), 0)
 }
 

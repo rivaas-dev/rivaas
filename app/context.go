@@ -41,6 +41,17 @@ import (
 // to avoid allocating on every error response.
 var defaultFormatter = riverrors.MustNew()
 
+// defaultStatusResolver is used when the context has no app, or when the app
+// has no configured resolver. It does not allocate.
+var defaultStatusResolver riverrors.StatusResolver = riverrors.DefaultStatusResolver{}
+
+// minFailStatus and maxFailStatus are the inclusive HTTP status range accepted
+// by Fail. Codes outside this range are logged and replaced with 500.
+const (
+	minFailStatus = 400
+	maxFailStatus = 599
+)
+
 // Context wraps router.Context with app-level features including binding and validation.
 // Context embeds router.Context to provide all HTTP routing functionality while adding
 // high-level integration with binding and validation packages.
@@ -49,7 +60,7 @@ var defaultFormatter = riverrors.MustNew()
 // created and initialized by the App (via the pool and wrapHandler). When constructing
 // a Context for tests (e.g. from the pool), set app for app-specific error formatter,
 // logging, and observability. If app is nil, methods like Fail() still work using the
-// default error formatter and slog.Default().
+// default error formatter, the default status resolver, and slog.Default().
 //
 // The app field is an intentional back-reference to the App instance. It enables
 // convenience methods (Fail, StartSpan, FinishSpan, RecordHistogram, IncrementCounter,
@@ -432,8 +443,13 @@ func (c *Context) bindForm(out any) error {
 // Fail automatically aborts the handler chain after writing the response.
 //
 // Fail is the recommended way to return errors in handlers.
-// The HTTP status is determined from the error (via ErrorType interface)
-// or defaults to 500 Internal Server Error.
+// The HTTP status comes from the configured [riverrors.StatusResolver].
+// The default resolver uses [riverrors.ErrorType], then 500.
+// Statuses outside 400-599 are logged and replaced with 500.
+//
+// For a 5xx status, the response uses a generic message unless
+// [WithExposeInternalErrors] is enabled. The original error is still logged.
+// A 4xx status keeps the original error text, code, and details.
 //
 // Fail selects the formatter based on:
 //   - Content negotiation (Accept header) if multiple formatters are configured
@@ -461,24 +477,43 @@ func (c *Context) Fail(err error) {
 	if err == nil {
 		return
 	}
-	c.fail(err)
+	c.fail(c.resolveErrorStatus(err), err)
 }
 
-// FailStatus responds with an error and explicit status code.
+// FailStatus responds with an error and an explicit status code.
 // FailStatus automatically aborts the handler chain.
 //
-// FailStatus is useful when you want to override the error's default status.
+// The status is used as given. It does not call the configured status resolver.
+// A status outside 400-599 is logged and replaced with 500.
+// A nil err uses the standard text for the status as the response message.
 //
 // Example:
 //
 //	c.FailStatus(http.StatusNotFound, err)
 //	c.FailStatus(http.StatusBadRequest, validationErr)
 func (c *Context) FailStatus(status int, err error) {
-	c.fail(riverrors.WithStatus(err, status))
+	c.fail(status, err)
 }
 
-// fail is the internal implementation that formats and writes the error response.
-func (c *Context) fail(err error) {
+// resolveErrorStatus uses the configured resolver, or the package default.
+func (c *Context) resolveErrorStatus(err error) int {
+	if c.app == nil || c.app.config == nil || c.app.config.errors == nil || c.app.config.errors.statusResolver == nil {
+		return defaultStatusResolver.Resolve(err)
+	}
+	return c.app.config.errors.statusResolver.Resolve(err)
+}
+
+// exposeInternalErrors reports the app exposure setting. A nil app hides 5xx details.
+func (c *Context) exposeInternalErrors() bool {
+	if c.app == nil || c.app.config == nil || c.app.config.errors == nil {
+		return false
+	}
+	return c.app.config.errors.exposeInternalErrors
+}
+
+// fail formats and writes the error response.
+// status is the caller-selected or resolved status. err is the original error.
+func (c *Context) fail(status int, err error) {
 	// Abort handler chain to prevent further processing
 	c.Abort()
 
@@ -487,31 +522,29 @@ func (c *Context) fail(err error) {
 		logger = c.app.BaseLogger()
 	}
 
-	// Select a formatter based on configuration
-	formatter := c.selectFormatter()
-
-	// Format the error (formatter is framework-agnostic)
-	response := formatter.Format(c.Request, err)
+	if status < minFailStatus || status > maxFailStatus {
+		logger.ErrorContext(c.RequestContext(), "Invalid HTTP error status; falling back to 500",
+			"original_status", status,
+			"status", http.StatusInternalServerError,
+			"method", c.Request.Method,
+			"path", c.Request.URL.Path,
+		)
+		status = http.StatusInternalServerError
+	}
 
 	// Log error with request context (trace_id/span_id injected automatically by contextHandler)
 	logger.ErrorContext(c.RequestContext(), "handler error",
 		"error", err,
 		"method", c.Request.Method,
 		"path", c.Request.URL.Path,
-		"status", response.Status,
+		"status", status,
 	)
 
-	// Write response
-	c.Header("Content-Type", response.ContentType)
-	if response.Headers != nil {
-		for key, values := range response.Headers {
-			for _, value := range values {
-				c.Header(key, value)
-			}
-		}
-	}
+	publicErr := publicError(status, err, c.exposeInternalErrors())
+	formatter := c.selectFormatter()
+	response := formatter.Format(c.Request, status, publicErr)
 
-	if jsonErr := c.JSON(response.Status, response.Body); jsonErr != nil {
+	if jsonErr := c.writeFormattedError(status, response); jsonErr != nil {
 		logger.ErrorContext(c.RequestContext(), "failed to write JSON response", "err", jsonErr)
 	}
 }
@@ -656,10 +689,13 @@ func (c *Context) TooManyRequests(err error) {
 // InternalError responds with a 500 Internal Server Error.
 // Pass nil for a generic "Internal Server Error" message.
 //
+// The original error is logged. The response uses "Internal Server Error"
+// unless [WithExposeInternalErrors] is enabled.
+//
 // Example:
 //
-//	c.InternalError(nil)   // generic
-//	c.InternalError(err)   // with error details (logged but sanitized in response)
+//	c.InternalError(nil) // generic
+//	c.InternalError(err) // logged; response is generic unless exposure is enabled
 func (c *Context) InternalError(err error) {
 	c.FailStatus(http.StatusInternalServerError, err)
 }
@@ -667,10 +703,13 @@ func (c *Context) InternalError(err error) {
 // ServiceUnavailable responds with a 503 Service Unavailable error.
 // Pass nil for a generic "Service Unavailable" message.
 //
+// The original error is logged. The response uses "Service Unavailable"
+// unless [WithExposeInternalErrors] is enabled. The HTTP status stays 503.
+//
 // Example:
 //
-//	c.ServiceUnavailable(nil)                              // generic
-//	c.ServiceUnavailable(fmt.Errorf("maintenance mode"))  // custom message
+//	c.ServiceUnavailable(nil)                             // generic
+//	c.ServiceUnavailable(fmt.Errorf("maintenance mode")) // logged; response stays generic by default
 func (c *Context) ServiceUnavailable(err error) {
 	c.FailStatus(http.StatusServiceUnavailable, err)
 }

@@ -26,6 +26,7 @@
 //   - Graceful shutdown handling
 //   - Server configuration management
 //   - Request binding and validation
+//   - Error responses that hide 5xx details unless [WithExposeInternalErrors] is set
 //   - OpenAPI/Swagger documentation with ETag-based caching
 //   - Health check endpoints
 //   - Development and production modes

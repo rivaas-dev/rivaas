@@ -1301,6 +1301,23 @@ var _ = Describe("App Integration", func() {
 					Expect(rec.Code).To(Equal(tt.expectCode), "path=%s", tt.path)
 				}
 			})
+
+			It("hides an internal error and keeps the problem content type", func() {
+				a := app.MustNew(
+					app.WithServiceName("test"),
+					app.WithServiceVersion("1.0.0"),
+				)
+				a.GET("/internal", func(c *app.Context) {
+					c.InternalError(fmt.Errorf("pq: password authentication failed for user admin"))
+				})
+				rec := httptest.NewRecorder()
+				req := httptest.NewRequest(http.MethodGet, "/internal", nil)
+				a.Router().ServeHTTP(rec, req)
+				Expect(rec.Code).To(Equal(http.StatusInternalServerError))
+				Expect(rec.Header().Get("Content-Type")).To(ContainSubstring("application/problem+json"))
+				Expect(rec.Body.String()).NotTo(ContainSubstring("password authentication"))
+				Expect(rec.Body.String()).To(ContainSubstring("Internal Server Error"))
+			})
 		})
 	})
 })
