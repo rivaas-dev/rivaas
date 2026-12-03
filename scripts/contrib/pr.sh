@@ -684,6 +684,14 @@ diffs_match_review() {
       return 1
     fi
   done
+  if ! got=$(contribution_change_sha256 "$BASE_REMOTE_SHA" "$@"); then
+    ui_error "Could not fingerprint the complete contribution."
+    return 1
+  fi
+  if [ "$got" != "${CONTRIB_SHA:-}" ]; then
+    ui_error "The complete contribution no longer matches the reviewed changes."
+    return 1
+  fi
   return 0
 }
 
@@ -706,7 +714,7 @@ commit_matches_paths() {
   local unit="$1"
   local sha="$2"
   local expected_file="$3"
-  local got file scope
+  local got file scope parent
   got=$(mktemp)
   "$GIT" diff-tree --no-commit-id --name-only -z -r "$sha" | sort -zu >"$got"
   if ! cmp -s -- "$expected_file" "$got"; then
@@ -715,14 +723,30 @@ commit_matches_paths() {
     return 1
   fi
   rm -f -- "$got"
+  parent=$("$GIT" rev-parse "${sha}^" 2>/dev/null || true)
+  if [ -z "$parent" ]; then
+    ui_error "Commit ${sha} has no parent, so its module ownership cannot be checked."
+    return 1
+  fi
+  local paths
+  paths=$(mktemp)
+  if ! diff_paths_z "$parent" "$sha" >"$paths"; then
+    ui_error "Could not list the paths in commit ${sha}."
+    rm -f -- "$paths"
+    return 1
+  fi
   while IFS= read -r -d '' file; do
     [ -n "$file" ] || continue
-    scope=$(category_for_path "$file")
+    # The module may exist only in the parent, which is the case when this
+    # commit deletes the module. HEAD and the worktree no longer have it.
+    scope=$(scope_in_revs "$file" "$sha" "$parent")
     if [ "$scope" != "$unit" ]; then
       ui_error "Commit ${sha} includes ${file}, which belongs to ${scope}."
+      rm -f -- "$paths"
       return 1
     fi
-  done < <("$GIT" diff-tree --no-commit-id --name-only -z -r "$sha")
+  done <"$paths"
+  rm -f -- "$paths"
 }
 
 other_staged() {
@@ -789,19 +813,29 @@ commit_module() {
 range_is_selected() {
   local base="$1"
   shift
-  local file scope ok s
-  while IFS= read -r file; do
+  local file scope ok s paths
+  paths=$(mktemp)
+  if ! diff_paths_z "$base" HEAD >"$paths"; then
+    ui_error "Could not list the branch changes."
+    rm -f -- "$paths"
+    return 1
+  fi
+  while IFS= read -r -d '' file; do
     [ -n "$file" ] || continue
-    scope=$(category_for_path "$file")
+    # Use the contribution base and the branch tip. A deleted module is
+    # still owned by that module because its go.mod remains in the base.
+    scope=$(scope_in_revs "$file" HEAD "$base")
     ok=0
     for s in "$@"; do
       [ "$s" = "$scope" ] && ok=1
     done
     if [ "$ok" -ne 1 ]; then
       ui_error "The branch diff includes ${file}, which belongs to ${scope} and was not selected."
+      rm -f -- "$paths"
       return 1
     fi
-  done < <("$GIT" diff --name-only "$base" HEAD)
+  done <"$paths"
+  rm -f -- "$paths"
 }
 
 run_policy() {
@@ -971,9 +1005,14 @@ run_mutations() {
   mapfile -t modules < <(printf '%s' "$state_json" | "$JQ" -r '.modules[]')
   body_file=$(mktemp)
   printf '%s\n' "$(printf '%s' "$state_json" | "$JQ" -r '.pr_body')" >"$body_file"
-  local unit stored recorded got any_recorded=0 branch_exists=0
+  local unit stored recorded got any_recorded=0 branch_exists=0 contrib_sha merges
   if "$GIT" show-ref --verify --quiet "refs/heads/${branch}"; then
     branch_exists=1
+  fi
+  contrib_sha=$(printf '%s' "$state_json" | "$JQ" -r '.contribution_sha256 // empty')
+  if [ -z "$contrib_sha" ]; then
+    rm -f -- "$body_file"
+    die "The saved contribution has no reviewed aggregate fingerprint. Individual commit fingerprints are not enough. Nothing was committed or pushed. Keep any commits you still want, then remove the unfinished local state and start again."
   fi
   for unit in "${modules[@]}"; do
     stored=$(printf '%s' "$state_json" | "$JQ" -r --arg unit "$unit" '.change_sha256[$unit] // empty')
@@ -1017,6 +1056,14 @@ run_mutations() {
         die "The ${unit} changes no longer match the reviewed changes. Nothing new was committed."
       fi
     done
+    if ! got=$(contribution_change_sha256 "$base_sha" "${modules[@]}"); then
+      rm -f -- "$body_file"
+      die "Could not fingerprint the complete contribution. Nothing new was committed."
+    fi
+    if [ "$got" != "$contrib_sha" ]; then
+      rm -f -- "$body_file"
+      die "The complete contribution no longer matches the reviewed changes. Nothing new was committed."
+    fi
   fi
   ensure_branch "$issue" "$branch" "$base_sha"
   state_json=$(issue_state "$issue")
@@ -1081,6 +1128,18 @@ run_mutations() {
       die "The ${unit} commit ${sha} does not match the reviewed changes. It was not pushed."
     fi
   done
+  # Per-commit fingerprints do not see a merge commit. Compare the final tree.
+  if ! got=$(range_change_sha256 "$base_sha" HEAD); then
+    die "Could not fingerprint the complete branch. It was not pushed."
+  fi
+  if [ "$got" != "$contrib_sha" ]; then
+    merges=$("$GIT" rev-list --merges "${base_sha}..HEAD" 2>/dev/null || true)
+    merges=${merges//$'\n'/ }
+    if [ -n "$merges" ]; then
+      die "The branch does not match the reviewed contribution. A merge commit changed the result: ${merges}. The branch was not rewritten and was not pushed."
+    fi
+    die "The branch does not match the reviewed contribution. It has additional, missing, or modified changes. The branch was not rewritten and was not pushed."
+  fi
   if ! run_policy "$base_sha" "$title" "$body_file" "$issue" "$closes"; then
     die "The pull request text does not pass policy. The branch was not pushed."
   fi
@@ -1240,7 +1299,7 @@ cmd_create() {
   declare -A MESSAGES=()
   declare -A DIFF_FILE=()
   declare -A CHANGE_SHA=()
-  local message commits_text=""
+  local message commits_text="" CONTRIB_SHA=""
   for unit in "${ordered[@]}"; do
     DIFF_FILE[$unit]=$(mktemp)
     if ! write_module_diff "${DIFF_FILE[$unit]}" "$unit"; then
@@ -1253,6 +1312,9 @@ cmd_create() {
       die "Could not fingerprint the ${unit} changes. Nothing was changed."
     fi
   done
+  if ! CONTRIB_SHA=$(contribution_change_sha256 "$BASE_REMOTE_SHA" "${ordered[@]}"); then
+    die "Could not fingerprint the complete contribution. Nothing was changed."
+  fi
   for unit in "${ordered[@]}"; do
     ui_info "Asking Cursor Agent for the ${unit} commit message."
     if ! message=$(generate_commit_message "$unit" "$issue_title" "$issue_body" "${DIFF_FILE[$unit]}" "${ordered[@]}"); then
@@ -1371,6 +1433,7 @@ cmd_create() {
       --argjson commits "$commits_json" \
       --argjson paths "$paths_json" \
       --argjson change_sha256 "$sha_json" \
+      --arg contribution_sha256 "$CONTRIB_SHA" \
       '{
         kind: "issue",
         issue: ($issue | tonumber),
@@ -1382,6 +1445,7 @@ cmd_create() {
         commits: $commits,
         paths: $paths,
         change_sha256: $change_sha256,
+        contribution_sha256: $contribution_sha256,
         pr_title: $title,
         pr_body: $body,
         closes: ($closes == 1),

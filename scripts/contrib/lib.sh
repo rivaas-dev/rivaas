@@ -601,7 +601,7 @@ write_worktree_manifest() {
   local unit="$1"
   local base="$2"
   local dest="$3"
-  local kind path old failed entry mode oid raw
+  local kind path old failed entry mode oid raw side
   raw=$(mktemp)
   failed=0
   printf 'base\t%s\n' "$base" >"$raw"
@@ -610,7 +610,29 @@ write_worktree_manifest() {
       unmerged|skip) continue ;;
     esac
     if [ "$kind" = renamed ] && [ -n "$old" ]; then
-      printf 'absent\t%s\n' "$old" >>"$raw"
+      # porcelain -z lists the current path, then the original path. The
+      # fields above are stored the other way around, so use the worktree.
+      # A missing path is the rename source. An unchanged path is a copy source.
+      for side in "$path" "$old"; do
+        if [ ! -e "$side" ] && [ ! -L "$side" ]; then
+          printf 'absent\t%s\n' "$side" >>"$raw"
+          continue
+        fi
+        if "$GIT" cat-file -e "HEAD:${side}" 2>/dev/null \
+          && "$GIT" diff --quiet HEAD -- "$side"; then
+          continue
+        fi
+        if ! entry=$(present_entry "$side"); then
+          printf 'Could not fingerprint %s.\n' "$side" >&2
+          failed=1
+          break
+        fi
+        mode=${entry%%$'\t'*}
+        oid=${entry#*$'\t'}
+        printf 'present\t%s\t%s\t%s\n' "$mode" "$oid" "$side" >>"$raw"
+      done
+      [ "$failed" -eq 0 ] || break
+      continue
     fi
     if [ ! -e "$path" ] && [ ! -L "$path" ]; then
       printf 'absent\t%s\n' "$path" >>"$raw"
@@ -633,15 +655,23 @@ write_worktree_manifest() {
   rm -f -- "$raw"
 }
 
-# Sorted manifest for the diff of one commit against its parent.
-write_commit_manifest() {
-  local commit="$1"
-  local base="$2"
+# Append outcome lines for the tree diff from $1 to $2.
+# A rename records the old path as absent and the new path as present.
+# The caller adds the reviewed base line and sorts.
+append_tree_diff_manifest() {
+  local from="$1"
+  local to="$2"
   local dest="$3"
-  local parent meta path newpath newmode newoid status raw
-  parent=$("$GIT" rev-parse "${commit}^" 2>/dev/null) || return 1
+  local meta path newpath newmode newoid status raw failed=0 rc
   raw=$(mktemp)
-  printf 'base\t%s\n' "$base" >"$raw"
+  # -M keeps a rename's old path in the manifest. D followed by A hashes the same.
+  "$GIT" diff-tree -M -r --raw -z "$from" "$to" >"$raw"
+  rc=$?
+  # diff-tree returns 1 when the trees differ. That is a result, not a failure.
+  if [ "$rc" -gt 1 ]; then
+    rm -f -- "$raw"
+    return 1
+  fi
   while IFS= read -r -d '' meta && IFS= read -r -d '' path; do
     [ -n "$meta" ] || continue
     meta=${meta#:}
@@ -652,32 +682,63 @@ write_commit_manifest() {
     status=$5
     case "$status" in
       A|M|T)
-        printf 'present\t%s\t%s\t%s\n' "$newmode" "$newoid" "$path" >>"$raw"
+        printf 'present\t%s\t%s\t%s\n' "$newmode" "$newoid" "$path" >>"$dest"
         ;;
       D)
-        printf 'absent\t%s\n' "$path" >>"$raw"
+        printf 'absent\t%s\n' "$path" >>"$dest"
         ;;
       R*)
-        IFS= read -r -d '' newpath || {
-          rm -f -- "$raw"
-          return 1
-        }
-        printf 'absent\t%s\n' "$path" >>"$raw"
-        printf 'present\t%s\t%s\t%s\n' "$newmode" "$newoid" "$newpath" >>"$raw"
+        IFS= read -r -d '' newpath || failed=1
+        [ "$failed" -eq 0 ] || break
+        printf 'absent\t%s\n' "$path" >>"$dest"
+        printf 'present\t%s\t%s\t%s\n' "$newmode" "$newoid" "$newpath" >>"$dest"
         ;;
       C*)
-        IFS= read -r -d '' newpath || {
-          rm -f -- "$raw"
-          return 1
-        }
-        printf 'present\t%s\t%s\t%s\n' "$newmode" "$newoid" "$newpath" >>"$raw"
+        IFS= read -r -d '' newpath || failed=1
+        [ "$failed" -eq 0 ] || break
+        printf 'present\t%s\t%s\t%s\n' "$newmode" "$newoid" "$newpath" >>"$dest"
         ;;
       *)
-        rm -f -- "$raw"
-        return 1
+        failed=1
+        break
         ;;
     esac
-  done < <("$GIT" diff-tree -r --raw -z "$parent" "$commit")
+  done <"$raw"
+  rm -f -- "$raw"
+  [ "$failed" -eq 0 ]
+}
+
+# Sorted manifest for the diff of one commit against its parent.
+# The base line is the reviewed contribution base, not the parent commit.
+write_commit_manifest() {
+  local commit="$1"
+  local base="$2"
+  local dest="$3"
+  local parent raw
+  parent=$("$GIT" rev-parse "${commit}^" 2>/dev/null) || return 1
+  raw=$(mktemp)
+  printf 'base\t%s\n' "$base" >"$raw"
+  if ! append_tree_diff_manifest "$parent" "$commit" "$raw"; then
+    rm -f -- "$raw"
+    return 1
+  fi
+  LC_ALL=C sort -o "$dest" "$raw"
+  rm -f -- "$raw"
+}
+
+# Sorted manifest for the complete diff from the reviewed base to a tip.
+# This is the final tree difference, so a merge commit cannot hide a change.
+write_range_manifest() {
+  local base="$1"
+  local head="$2"
+  local dest="$3"
+  local raw
+  raw=$(mktemp)
+  printf 'base\t%s\n' "$base" >"$raw"
+  if ! append_tree_diff_manifest "$base" "$head" "$raw"; then
+    rm -f -- "$raw"
+    return 1
+  fi
   LC_ALL=C sort -o "$dest" "$raw"
   rm -f -- "$raw"
 }
@@ -714,6 +775,90 @@ commit_change_sha256() {
   }
   rm -f -- "$manifest"
   printf '%s\n' "$sum"
+}
+
+# SHA-256 of every selected module together.
+# This is the reviewed contribution. It is not a hash of the AI diff,
+# and it is not the concatenation of the per-module digests.
+contribution_change_sha256() {
+  local base="$1"
+  shift
+  local unit part raw sum
+  raw=$(mktemp)
+  printf 'base\t%s\n' "$base" >"$raw"
+  for unit in "$@"; do
+    part=$(mktemp)
+    if ! write_worktree_manifest "$unit" "$base" "$part"; then
+      rm -f -- "$raw" "$part"
+      return 1
+    fi
+    awk -F '\t' '$1 != "base"' "$part" >>"$raw"
+    rm -f -- "$part"
+  done
+  LC_ALL=C sort -o "$raw" "$raw"
+  sum=$(sha256_file "$raw") || {
+    rm -f -- "$raw"
+    return 1
+  }
+  rm -f -- "$raw"
+  printf '%s\n' "$sum"
+}
+
+# SHA-256 of the final tree diff from the reviewed base to a tip.
+range_change_sha256() {
+  local base="$1"
+  local head="$2"
+  local manifest sum
+  manifest=$(mktemp)
+  if ! write_range_manifest "$base" "$head" "$manifest"; then
+    rm -f -- "$manifest"
+    return 1
+  fi
+  sum=$(sha256_file "$manifest") || {
+    rm -f -- "$manifest"
+    return 1
+  }
+  rm -f -- "$manifest"
+  printf '%s\n' "$sum"
+}
+
+# NUL-separated paths in a tree diff, including both sides of a rename.
+diff_paths_z() {
+  local from="$1"
+  local to="$2"
+  local meta path newpath status raw failed=0 rc
+  raw=$(mktemp)
+  # -M reports the old path and the new path, so both sides are scoped.
+  "$GIT" diff-tree -M -r --raw -z "$from" "$to" >"$raw"
+  rc=$?
+  # diff-tree returns 1 when the trees differ. That is a result, not a failure.
+  if [ "$rc" -gt 1 ]; then
+    rm -f -- "$raw"
+    return 1
+  fi
+  while IFS= read -r -d '' meta && IFS= read -r -d '' path; do
+    [ -n "$meta" ] || continue
+    meta=${meta#:}
+    # shellcheck disable=SC2086
+    set -- $meta
+    status=${5:-}
+    case "$status" in
+      A|M|T|D)
+        printf '%s\0' "$path"
+        ;;
+      R*|C*)
+        IFS= read -r -d '' newpath || failed=1
+        [ "$failed" -eq 0 ] || break
+        printf '%s\0%s\0' "$path" "$newpath"
+        ;;
+      *)
+        failed=1
+        break
+        ;;
+    esac
+  done <"$raw"
+  rm -f -- "$raw"
+  [ "$failed" -eq 0 ]
 }
 
 module_diff_text() {
