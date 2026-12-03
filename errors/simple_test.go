@@ -31,45 +31,34 @@ func TestSimple_Format(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name       string
-		formatter  Formatter
-		err        error
-		wantStatus int
+		name      string
+		formatter Formatter
+		err       error
+		status    int
 	}{
 		{
-			name:       "simple error",
-			formatter:  MustNew(WithSimple()),
-			err:        &testError{message: "something went wrong"},
-			wantStatus: http.StatusInternalServerError,
+			name:      "simple error",
+			formatter: MustNew(WithSimple()),
+			err:       &testError{message: "something went wrong"},
+			status:    http.StatusInternalServerError,
 		},
 		{
-			name:       "error with code",
-			formatter:  MustNew(WithSimple()),
-			err:        &testErrorWithCode{message: "validation failed", code: "validation_error"},
-			wantStatus: http.StatusInternalServerError,
+			name:      "error with code",
+			formatter: MustNew(WithSimple()),
+			err:       &testErrorWithCode{message: "validation failed", code: "validation_error"},
+			status:    http.StatusBadRequest,
 		},
 		{
-			name:       "error with status",
-			formatter:  MustNew(WithSimple()),
-			err:        &testErrorWithStatus{message: "not found", status: http.StatusNotFound},
-			wantStatus: http.StatusNotFound,
+			name:      "supplied status overrides declared status",
+			formatter: MustNew(WithSimple()),
+			err:       &testErrorWithStatus{message: "not found", status: http.StatusNotFound},
+			status:    http.StatusConflict,
 		},
 		{
-			name:       "error with details",
-			formatter:  MustNew(WithSimple()),
-			err:        &testErrorWithDetails{message: "validation failed", details: map[string]any{"field": "error"}},
-			wantStatus: http.StatusInternalServerError,
-		},
-		{
-			name: "custom status resolver",
-			formatter: MustNew(
-				WithSimple(),
-				WithStatusResolver(func(error) int {
-					return http.StatusTeapot
-				}),
-			),
-			err:        &testError{message: "test"},
-			wantStatus: http.StatusTeapot,
+			name:      "error with details",
+			formatter: MustNew(WithSimple()),
+			err:       &testErrorWithDetails{message: "validation failed", details: map[string]any{"field": "error"}},
+			status:    http.StatusBadRequest,
 		},
 	}
 
@@ -77,9 +66,8 @@ func TestSimple_Format(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			req := httptest.NewRequest(http.MethodGet, "/test", nil)
-			response := tt.formatter.Format(req, tt.err)
+			response := tt.formatter.Format(req, tt.status, tt.err)
 
-			assert.Equal(t, tt.wantStatus, response.Status, "Status")
 			assert.Equal(t, "application/json; charset=utf-8", response.ContentType, "ContentType")
 
 			body, ok := response.Body.(map[string]any)
@@ -115,7 +103,7 @@ func TestSimple_MarshalJSON(t *testing.T) {
 	}
 
 	req := httptest.NewRequest(http.MethodGet, "/test", nil)
-	response := formatter.Format(req, err)
+	response := formatter.Format(req, http.StatusBadRequest, err)
 
 	data, marshalErr := json.Marshal(response.Body)
 	require.NoError(t, marshalErr, "MarshalJSON failed")

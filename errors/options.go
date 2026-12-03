@@ -37,7 +37,6 @@ type config struct {
 	// RFC9457-specific
 	rfc9457BaseURL   string
 	typeResolver     func(error) string
-	statusResolver   func(error) int
 	errorIDGenerator func() string
 	disableErrorID   bool
 }
@@ -104,17 +103,10 @@ func WithSimple() Option {
 
 // WithProblemTypeResolver sets the TypeResolver for the RFC9457 formatter.
 // Only applies when using WithRFC9457. If nil, default mapping is used.
+// The resolver sees the error passed to Format. It does not choose the HTTP status.
 func WithProblemTypeResolver(fn func(error) string) Option {
 	return func(c *config) {
 		c.typeResolver = fn
-	}
-}
-
-// WithProblemStatusResolver sets the StatusResolver for the RFC9457 formatter.
-// Only applies when using WithRFC9457. If nil, default logic (ErrorType interface, then 500) is used.
-func WithProblemStatusResolver(fn func(error) int) Option {
-	return func(c *config) {
-		c.statusResolver = fn
 	}
 }
 
@@ -131,13 +123,5 @@ func WithProblemErrorIDGenerator(fn func() string) Option {
 func WithDisableProblemErrorID() Option {
 	return func(c *config) {
 		c.disableErrorID = true
-	}
-}
-
-// WithStatusResolver sets the StatusResolver for formatters that support it (RFC9457, JSONAPI, Simple).
-// If nil, default logic (ErrorType interface or 500) is used.
-func WithStatusResolver(fn func(error) int) Option {
-	return func(c *config) {
-		c.statusResolver = fn
 	}
 }

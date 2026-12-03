@@ -501,6 +501,65 @@ func WithErrorFormatters(formatters map[string]errors.Formatter) Option {
 	}
 }
 
+// WithErrorStatusResolver sets the resolver used by [Context.Fail].
+// FailStatus and the explicit-status helpers do not call it.
+//
+// The default is [errors.DefaultStatusResolver]. A nil resolver, including a
+// nil [errors.StatusResolverFunc], fails configuration validation.
+// Changing the formatter does not change this resolver.
+//
+// Example:
+//
+//	app.MustNew(
+//	    app.WithErrorStatusResolver(errors.StatusResolverFunc(func(err error) int {
+//	        return errors.DefaultStatusResolver{}.Resolve(err)
+//	    })),
+//	)
+func WithErrorStatusResolver(resolver errors.StatusResolver) Option {
+	return func(c *config) {
+		if c.errors == nil {
+			c.errors = &errorsConfig{}
+		}
+		if err := validateStatusResolver(resolver); err != nil {
+			c.errors.resolverErr = err
+			return
+		}
+		c.errors.resolverErr = nil
+		c.errors.statusResolver = resolver
+	}
+}
+
+// validateStatusResolver rejects a nil resolver, including a nil function adapter.
+func validateStatusResolver(resolver errors.StatusResolver) error {
+	if resolver == nil {
+		return fmt.Errorf("error status resolver cannot be nil")
+	}
+	fn, ok := resolver.(errors.StatusResolverFunc)
+	if ok && fn == nil {
+		return fmt.Errorf("error status resolver cannot be nil")
+	}
+	return nil
+}
+
+// WithExposeInternalErrors controls whether 5xx responses include the original error.
+// The default is false in every environment. The option does not change status
+// resolution, status validation, formatter selection, or logging.
+//
+// Enabling it sends internal error text, codes, and details to clients.
+// Leave it disabled unless that exposure is acceptable.
+//
+// Example:
+//
+//	app.MustNew(app.WithExposeInternalErrors(true))
+func WithExposeInternalErrors(enabled bool) Option {
+	return func(c *config) {
+		if c.errors == nil {
+			c.errors = &errorsConfig{}
+		}
+		c.errors.exposeInternalErrors = enabled
+	}
+}
+
 // WithDefaultErrorFormat sets the default format when no Accept header matches.
 // Only used when content-negotiated formatters are configured (via [WithErrorFormatterFor] with non-empty media types or [WithErrorFormatters]).
 //

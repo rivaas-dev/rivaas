@@ -22,8 +22,12 @@
 //   - Simple: Simple JSON error responses (application/json)
 //
 // The package is independent of any HTTP framework and can be used with any
-// HTTP handler. Domain errors can implement optional interfaces (ErrorType,
-// ErrorDetails, ErrorCode) to control status codes and provide structured details.
+// HTTP handler. Domain errors can implement optional interfaces ([ErrorType],
+// [ErrorDetails], [ErrorCode]) to declare a status and provide structured details.
+//
+// [Formatter] does not choose the HTTP status. Call [StatusResolver.Resolve]
+// first, then [Formatter.Format]. This package does not validate the status,
+// hide internal error text, or write the HTTP response. The caller does.
 //
 // The errors package follows the functional options pattern:
 //   - Options (WithRFC9457, WithJSONAPI, WithSimple) apply to an internal config
@@ -49,10 +53,12 @@
 //	func handler(w http.ResponseWriter, r *http.Request) {
 //		err := someOperation()
 //		if err != nil {
+//			resolver := errors.DefaultStatusResolver{}
 //			formatter := errors.MustNew(errors.WithRFC9457("https://api.example.com/problems"))
-//			response := formatter.Format(r, err)
+//			status := resolver.Resolve(err)
+//			response := formatter.Format(r, status, err)
 //			w.Header().Set("Content-Type", response.ContentType)
-//			w.WriteHeader(response.Status)
+//			w.WriteHeader(status)
 //			json.NewEncoder(w).Encode(response.Body)
 //			return
 //		}
@@ -61,12 +67,14 @@
 // JSON:API format:
 //
 //	formatter := errors.MustNew(errors.WithJSONAPI())
-//	response := formatter.Format(r, err)
+//	status := errors.DefaultStatusResolver{}.Resolve(err)
+//	response := formatter.Format(r, status, err)
 //
 // Simple JSON format:
 //
 //	formatter := errors.MustNew(errors.WithSimple())
-//	response := formatter.Format(r, err)
+//	status := errors.DefaultStatusResolver{}.Resolve(err)
+//	response := formatter.Format(r, status, err)
 //
 // # Error Interfaces
 //
@@ -104,6 +112,15 @@
 //
 // This package works independently without the full Rivaas framework. Use it
 // with any Go HTTP handler (net/http, Gin, Echo, etc.).
+//
+// Standalone callers resolve the status, format the error, and write the
+// response. They also decide whether the status is valid, whether internal
+// error text is safe to show, and how to log the original error.
+//
+//	resolver := errors.DefaultStatusResolver{}
+//	formatter := errors.MustNew()
+//	status := resolver.Resolve(err)
+//	response := formatter.Format(req, status, err)
 //
 // # Examples
 //
