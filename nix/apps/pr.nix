@@ -1,5 +1,6 @@
-# Pull request app: prepare a module branch and open GitHub pull requests.
-# Commit messages stay in nix/apps/commit.nix. Releases stay in nix/apps/release.nix.
+# Pull request app: one issue, one branch, one pull request.
+# Each selected module gets its own commit. Releases stay in nix/apps/release.nix.
+# The standalone commit tool stays in nix/apps/commit.nix.
 { pkgs, lib }:
 
 let
@@ -8,7 +9,7 @@ in
 {
   pr = {
     type = "app";
-    meta.description = "Prepare, create, and check pull requests";
+    meta.description = "Create one pull request for a GitHub issue";
     program = toString (pkgs.writeShellScript "rivaas-pr" ''
       set -uo pipefail
       export GIT=${pkgs.git}/bin/git

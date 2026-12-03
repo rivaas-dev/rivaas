@@ -1,13 +1,12 @@
 #!/usr/bin/env bash
-# Validate pull request title and body. Warnings do not fail the check.
-# GitHub Actions passes the event payload. Tests pass files.
+# Validate pull request title, body, and commit boundaries.
+# A pull request may change more than one module. A commit may not.
+# Warnings do not fail the check. GitHub Actions passes the event payload.
 set -uo pipefail
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=lib.sh
 source "$script_dir/lib.sh"
-
-GH="${GH:-gh}"
 
 usage() {
   cat <<'EOF'
@@ -16,10 +15,12 @@ Usage: pr-policy.sh --title TITLE --body-file FILE --files-file FILE [options]
 Options:
   --draft true|false     Pull request is a draft (default false)
   --repo-root DIR        Repository root used to discover module scopes
-  --dep NUMBER=STATE     Dependency state (OPEN, DRAFT, MERGED, CLOSED, UNKNOWN)
-  --offline              Do not call gh
+  --offline              Accepted for compatibility. This check does not call gh.
 
-STATE examples: OPEN, DRAFT, MERGED, CLOSED, UNKNOWN
+The commit check reads git history when POLICY_BASE_SHA or GITHUB_BASE_REF
+is available. POLICY_HEAD_SHA selects the pull request head. Without it, the
+check uses HEAD. Merge commits are skipped. A remaining commit must stay in
+one module.
 EOF
 }
 
@@ -28,8 +29,6 @@ BODY_FILE=""
 FILES_FILE=""
 DRAFT=false
 REPO_ROOT="."
-OFFLINE=0
-declare -A DEP_STATE=()
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -38,12 +37,7 @@ while [ "$#" -gt 0 ]; do
     --files-file) FILES_FILE="${2:-}"; shift 2 ;;
     --draft) DRAFT="${2:-false}"; shift 2 ;;
     --repo-root) REPO_ROOT="${2:-.}"; shift 2 ;;
-    --offline) OFFLINE=1; shift ;;
-    --dep)
-      pair="${2:-}"
-      DEP_STATE["${pair%%=*}"]="${pair#*=}"
-      shift 2
-      ;;
+    --offline) shift ;;
     -h|--help) usage; exit 0 ;;
     *) printf 'unknown argument: %s\n' "$1" >&2; usage >&2; exit 2 ;;
   esac
@@ -78,6 +72,14 @@ cd "$REPO_ROOT" || {
   exit 2
 }
 
+case "$DRAFT" in
+  true|false) ;;
+  *)
+    printf 'draft must be true or false\n' >&2
+    exit 2
+    ;;
+esac
+
 known_scope() {
   local scope="$1"
   if is_contrib "$scope"; then
@@ -87,38 +89,6 @@ known_scope() {
     return 1
   fi
   "$GIT" cat-file -e "HEAD:${scope}/go.mod" 2>/dev/null
-}
-
-strip_html_comments() {
-  awk '
-    BEGIN { comment = 0 }
-    {
-      line = $0
-      out = ""
-      while (length(line) > 0) {
-        if (comment) {
-          i = index(line, "-->")
-          if (i == 0) {
-            line = ""
-            break
-          }
-          line = substr(line, i + 3)
-          comment = 0
-        } else {
-          i = index(line, "<!--")
-          if (i == 0) {
-            out = out line
-            line = ""
-            break
-          }
-          out = out substr(line, 1, i - 1)
-          line = substr(line, i + 4)
-          comment = 1
-        }
-      }
-      if (!comment) print out
-    }
-  '
 }
 
 summary_text() {
@@ -143,17 +113,19 @@ field_value() {
   sed -n "s/^\*\*${label}:\*\*[[:space:]]*//p" "$BODY_FILE" | head -1
 }
 
-title_re='^[^[:space:]:]+: [^[:space:]].{2,}$'
-title_scope=""
+title_generic() {
+  local folded
+  folded=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')
+  case "$folded" in
+    update|updates|change|changes|fix|fixes|wip) return 0 ;;
+  esac
+  return 1
+}
 
-if ! printf '%s\n' "$TITLE" | grep -Eq "$title_re"; then
-  policy_error "PR title must look like \"app: add generic bind methods\" or \"contrib: improve the pull request helper\"."
-else
-  title_scope=${TITLE%%:*}
-  if ! known_scope "$title_scope"; then
-    policy_error "Prefix \"${title_scope}\" is not a released module path or contrib. Example and benchmark directories use the parent module, such as app or router."
-    title_scope=""
-  fi
+if [ "${#TITLE}" -lt 12 ] || ! printf '%s\n' "$TITLE" | grep -Eq '[[:space:]]'; then
+  policy_error "PR title must be a short sentence that describes the contribution."
+elif title_generic "$TITLE"; then
+  policy_error "PR title must describe the change. \"${TITLE}\" does not."
 fi
 
 summary=$(summary_text | tr -d '[:space:]')
@@ -168,213 +140,6 @@ elif printf '%s\n' "$related" | grep -Eq '^No related issue \(maintenance\)\.[[:
   :
 else
   policy_error "Related Issue must contain \"Refs #<number>\" (or Closes/Fixes) or the line \"No related issue (maintenance).\" An empty \"Refs #\" does not count."
-fi
-
-if printf '%s\n' "$related" | grep -Eq '(Fixes|Closes|Resolves) #[0-9]+' \
-  && printf '%s\n' "$related" | grep -Eq 'parent issue|Fixes #[0-9]+'; then
-  :
-fi
-
-primary=$(field_value "Module")
-if [ -z "$primary" ]; then
-  primary=$(field_value "Primary module")
-fi
-primary=$(printf '%s' "$primary" | sed 's/[[:space:]]*$//')
-if [ -z "$primary" ]; then
-  policy_error "Set **Module:** to the module directory (for example router or middleware/bodylimit) or contrib."
-elif ! known_scope "$primary"; then
-  policy_error "Module \"${primary}\" is not a released module path or contrib. Example and benchmark directories use the parent module."
-fi
-
-if [ -z "$(field_value "Breaking changes")" ]; then
-  policy_warn "Add **Breaking changes:** (No, or a short description) so reviewers can see the release impact."
-fi
-
-depends=$(field_value "Depends on")
-depends=$(printf '%s' "$depends" | sed 's/[[:space:]]*$//')
-depends_norm=$(printf '%s' "$depends" | tr '[:upper:]' '[:lower:]')
-
-# Print "STATE<TAB>merge-sha". A function-local assignment would not survive the return.
-lookup_dep() {
-  local num="$1"
-  if [ -n "${DEP_STATE[$num]:-}" ]; then
-    printf '%s\t\n' "${DEP_STATE[$num]}"
-    return 0
-  fi
-  if [ "$OFFLINE" -eq 1 ]; then
-    printf '%s\t\n' UNKNOWN
-    return 0
-  fi
-  local raw oid state
-  local -a repo_flag=()
-  if [ -n "${GITHUB_REPOSITORY:-}" ]; then
-    repo_flag=(--repo "$GITHUB_REPOSITORY")
-  fi
-  if ! raw=$("$GH" pr view "$num" "${repo_flag[@]}" --json state,isDraft,mergeCommit 2>/dev/null); then
-    printf '%s\t\n' UNKNOWN
-    return 0
-  fi
-  oid=$(printf '%s' "$raw" | "$JQ" -r '.mergeCommit.oid // empty')
-  state=$(printf '%s' "$raw" | "$JQ" -r 'if .isDraft then "DRAFT" else .state end')
-  printf '%s\t%s\n' "$state" "$oid"
-}
-
-# 0 when every changed file belongs to want. 1 mismatch (DEP_BAD_SCOPE). 2 unreadable.
-dep_changed_scope() {
-  local num="$1"
-  local want="$2"
-  local merge="$3"
-  local raw file scope
-  DEP_BAD_SCOPE=""
-  [ -n "${POLICY_REPO:-}" ] || return 2
-  [ -n "$merge" ] || return 2
-  raw=$(mktemp)
-  if ! "$GH" api --paginate "repos/${POLICY_REPO}/pulls/${num}/files" >"$raw" 2>/dev/null; then
-    rm -f -- "$raw"
-    return 2
-  fi
-  if ! "$JQ" -e -s 'any(.[]; type == "array" and length > 0)' "$raw" >/dev/null 2>&1; then
-    rm -f -- "$raw"
-    return 2
-  fi
-  while IFS= read -r file; do
-    [ -n "$file" ] || continue
-    scope=$(scope_in_revs "$file" "$merge" "${BASE_REMOTE_SHA:-}")
-    if [ "$scope" != "$want" ]; then
-      DEP_BAD_SCOPE=$scope
-      rm -f -- "$raw"
-      return 1
-    fi
-  done < <("$JQ" -sr '.[] | .[] | .filename, (.previous_filename // empty) | select(. != null and . != "")' "$raw")
-  rm -f -- "$raw"
-  return 0
-}
-
-policy_repo() {
-  if [ -n "${GITHUB_REPOSITORY:-}" ]; then
-    printf '%s\n' "$GITHUB_REPOSITORY"
-    return 0
-  fi
-  local remote url slug
-  for remote in "${BASE_REMOTE:-}" upstream origin; do
-    [ -n "$remote" ] || continue
-    url=$("$GIT" remote get-url "$remote" 2>/dev/null || true)
-    slug=$(slug_from_url "$url" 2>/dev/null || true)
-    [ -n "$slug" ] || continue
-    printf '%s\n' "$slug"
-    return 0
-  done
-  return 1
-}
-
-note_dep() {
-  if [ "$DRAFT" = true ]; then
-    policy_warn "$*"
-  else
-    policy_error "$*"
-  fi
-}
-
-# Each comma-separated clause is "#N module/v1.2.3" or "#N contrib".
-if [ -n "$depends" ] && [ "$depends_norm" != none ]; then
-  load_base_context "${GITHUB_BASE_REF:-${POLICY_BASE:-$(default_branch_name)}}"
-  POLICY_REPO=$(policy_repo || true)
-  pub_remote=${BASE_REMOTE:-origin}
-  clause_text=${depends//,/$'\n'}
-  while IFS= read -r clause; do
-    clause=$(printf '%s' "$clause" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
-    [ -n "$clause" ] || continue
-    if ! [[ "$clause" =~ ^#([0-9]+)[[:space:]]+([^[:space:]]+)$ ]]; then
-      note_dep "Depends on entry \"${clause}\" must look like #8 binding/v0.4.0 or #10 contrib."
-      continue
-    fi
-    num=${BASH_REMATCH[1]}
-    token=${BASH_REMATCH[2]}
-    scope=""
-    ver=""
-    if [ "$token" = contrib ]; then
-      scope=contrib
-    elif [[ "$token" =~ ^(.+)/v([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)$ ]]; then
-      scope=${BASH_REMATCH[1]}
-      ver=v${BASH_REMATCH[2]}
-      if printf '%s\n' "$ver" | grep -Eq -- '-[0-9]{14}-'; then
-        note_dep "Depends on #${num} uses ${ver}, which is not a module release tag."
-        continue
-      fi
-    else
-      note_dep "Depends on #${num} has invalid scope \"${token}\". Use a module tag or contrib."
-      continue
-    fi
-    dep_line=$(lookup_dep "$num")
-    state=${dep_line%%$'\t'*}
-    merge=${dep_line#*$'\t'}
-    case "$state" in
-      MERGED) ;;
-      OPEN|DRAFT|CLOSED)
-        note_dep "Depends on #${num}, which is ${state}. A closed pull request is not merged."
-        continue
-        ;;
-      *)
-        note_dep "Could not verify dependency #${num}. It is not treated as satisfied."
-        continue
-        ;;
-    esac
-    if [ -z "$merge" ]; then
-      note_dep "Depends on #${num} is merged, but its merge commit is unknown."
-      continue
-    fi
-    if [ -z "${BASE_REMOTE_SHA:-}" ]; then
-      note_dep "Could not read the published default branch. #${num} was not accepted."
-      continue
-    fi
-    if ! "$GIT" cat-file -e "${merge}^{commit}" 2>/dev/null; then
-      "$GIT" fetch --no-tags "$pub_remote" "$merge" >/dev/null 2>&1 || true
-    fi
-    if ! "$GIT" merge-base --is-ancestor "$merge" "$BASE_REMOTE_SHA" 2>/dev/null; then
-      note_dep "The merge commit of #${num} is not on the published default branch."
-      continue
-    fi
-    dep_changed_scope "$num" "$scope" "$merge"
-    scope_code=$?
-    if [ "$scope_code" -eq 2 ]; then
-      note_dep "Could not read the files in #${num}. Its scope was not accepted."
-      continue
-    fi
-    if [ "$scope_code" -eq 1 ]; then
-      note_dep "Depends on #${num} says ${scope}, but the pull request changes ${DEP_BAD_SCOPE}."
-      continue
-    fi
-    [ "$scope" = contrib ] && continue
-    if [ "$OFFLINE" -eq 1 ]; then
-      note_dep "Depends on ${token} was not checked because tag lookup is offline."
-      continue
-    fi
-    published_tag_contains "$scope" "$merge" "$pub_remote" "$token"
-    tag_code=$?
-    if [ "$tag_code" -eq 2 ]; then
-      note_dep "Could not verify published tag ${token}. It is not treated as released."
-      continue
-    fi
-    if [ "$tag_code" -ne 0 ]; then
-      note_dep "Published tag ${token} is not on ${pub_remote}, or it does not contain the merge commit of #${num}."
-      continue
-    fi
-    if [ -n "$primary" ] && [ "$primary" != contrib ]; then
-      required_version "$primary" "$scope" HEAD "$merge"
-      req_code=$?
-      case "$req_code" in
-        0)
-          if [ -n "$REQ_VERSION" ] && [ "$REQ_VERSION" != "$ver" ]; then
-            note_dep "${primary}/go.mod requires ${scope} ${REQ_VERSION}, not ${ver}."
-          fi
-          ;;
-        1) note_dep "${primary}/go.mod does not require ${scope} in the committed revision." ;;
-        2) note_dep "Could not read the committed go.mod for ${primary} or ${scope}. An uncommitted edit was not used." ;;
-        3) note_dep "${primary}/go.mod requires ${REQ_VERSION}, which cannot be checked as a release tag." ;;
-        *) note_dep "Could not read the required version of ${scope} from ${primary}/go.mod." ;;
-      esac
-    fi
-  done <<<"$clause_text"
 fi
 
 declare -A scopes_hit=()
@@ -397,25 +162,183 @@ for _s in "${!scopes_hit[@]}"; do
   only_scope=$_s
 done
 scope_list=${scope_list%, }
-if [ "$scope_count" -gt 1 ]; then
-  policy_error "This pull request changes more than one scope (${scope_list}). Open one pull request per module. A rename that crosses those scopes needs the same split."
-elif [ "$scope_count" -eq 1 ] && [ -n "$primary" ] && [ "$primary" != "$only_scope" ]; then
-  policy_error "Module is ${primary}, but the changed files belong to ${only_scope}."
-elif [ "$scope_count" -eq 1 ] && [ -n "$title_scope" ] && [ "$title_scope" != "$only_scope" ]; then
-  policy_error "Title prefix is ${title_scope}, but the changed files belong to ${only_scope}."
+
+listed=$(field_value "Modules")
+if [ -z "$listed" ]; then
+  listed=$(field_value "Module")
+fi
+listed=$(printf '%s' "$listed" | sed 's/[[:space:]]*$//')
+if [ -z "$listed" ]; then
+  policy_error "Set **Modules:** to the module directories this pull request changes, separated by commas. Use contrib for repository-wide files."
+else
+  declare -A listed_hit=()
+  listed_count=0
+  old_ifs=$IFS
+  IFS=','
+  read -r -a listed_parts <<<"$listed"
+  IFS=$old_ifs
+  for part in "${listed_parts[@]}"; do
+    part=$(printf '%s' "$part" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+    [ -n "$part" ] || continue
+    if ! known_scope "$part"; then
+      policy_error "Module \"${part}\" is not a released module path or contrib. Example and benchmark directories use the parent module."
+      continue
+    fi
+    listed_hit["$part"]=1
+    listed_count=$((listed_count + 1))
+  done
+  for _s in "${!scopes_hit[@]}"; do
+    if [ -z "${listed_hit[$_s]:-}" ]; then
+      policy_error "The changed files include ${_s}, and **Modules:** does not list it."
+    fi
+  done
+  for part in "${!listed_hit[@]}"; do
+    if [ -z "${scopes_hit[$part]:-}" ]; then
+      policy_error "**Modules:** lists ${part}, and the changed files do not include it."
+    fi
+  done
+  if [ "$listed_count" -eq 0 ]; then
+    policy_error "Set **Modules:** to the module directories this pull request changes."
+  fi
+fi
+
+if [[ "$TITLE" =~ ^([^[:space:]:]+):[[:space:]]+ ]]; then
+  title_scope=${BASH_REMATCH[1]}
+  if known_scope "$title_scope"; then
+    if [ "$scope_count" -gt 1 ]; then
+      policy_error "This pull request changes more than one module (${scope_list}). Its title cannot use the single module prefix \"${title_scope}:\"."
+    elif [ -n "$only_scope" ] && [ "$title_scope" != "$only_scope" ]; then
+      policy_error "Title prefix is ${title_scope}, but the changed files belong to ${only_scope}."
+    fi
+  fi
+fi
+
+if printf '%s\n' "$TITLE" | prose_has_em_dash; then
+  policy_error "The pull request title contains an em dash. Use a period, a comma, a colon, or parentheses."
+fi
+
+visible_body=$(strip_html_comments <"$BODY_FILE")
+if printf '%s\n' "$visible_body" | prose_has_em_dash; then
+  policy_error "The pull request body contains an em dash outside a code block. Use a period, a comma, a colon, or parentheses."
+fi
+
+while IFS= read -r problem; do
+  [ -n "$problem" ] || continue
+  case "$problem" in
+    empty)
+      policy_error "A migration alert has no guidance. Remove the alert, or write the migration."
+      ;;
+    nested)
+      policy_error "A migration alert is nested in a list. Place the alert after that module's bullets."
+      ;;
+    repeated-label)
+      policy_error "A migration alert repeats the Migration heading. Use one heading, and put extra steps in one bullet list."
+      ;;
+    missing-label)
+      policy_error "A migration alert needs one **Migration** heading."
+      ;;
+    mkdocs)
+      policy_error "Use a GitHub alert (> [!TIP]) for migration guidance. MkDocs admonition syntax is not accepted."
+      ;;
+    *)
+      policy_error "The migration alert is not valid (${problem})."
+      ;;
+  esac
+done < <(printf '%s\n' "$visible_body" | tip_alert_problems)
+
+breaking=$(printf '%s\n' "$visible_body" | breaking_prose)
+breaking_flat=$(printf '%s\n' "$breaking" | tr -d '[:space:]')
+if [ -z "$breaking_flat" ]; then
+  policy_error "Breaking Changes is empty. Describe each break, say what is still uncertain, or write \"None.\" HTML comments and alert markers do not count."
+elif ! printf '%s\n' "$breaking" | grep -Eq '^[-*] '; then
+  if ! printf '%s\n' "$breaking" | grep -Eq '^None\.[[:space:]]*$'; then
+    policy_error "Breaking Changes needs one bullet per break, or the line \"None.\" An alert does not replace that description."
+  fi
+fi
+
+depends=$(field_value "Depends on")
+depends=$(printf '%s' "$depends" | sed 's/[[:space:]]*$//')
+if [ -z "$depends" ]; then
+  policy_warn "Add **Depends on:** None, or name another pull request this one waits on. A module release tag is not required to open the pull request."
 fi
 
 gomod_changed=0
 if grep -Eq '(^|/)go\.mod$' "$FILES_FILE"; then
   gomod_changed=1
 fi
-if [ "$gomod_changed" -eq 1 ] && { [ -z "$depends" ] || [ "$depends_norm" = none ]; }; then
-  policy_warn "A go.mod file changed and Depends on is None. Confirm the required module versions are already published. A local workspace replace does not prove that."
+if [ "$gomod_changed" -eq 1 ]; then
+  policy_warn "A go.mod file changed. Confirm the required versions before release. Opening this pull request does not publish a module."
 fi
 
-if [ -n "$primary" ] && [ -n "$title_scope" ] && [ "$title_scope" != "$primary" ]; then
-  policy_error "Title prefix (${title_scope}) and module (${primary}) differ."
-fi
+# One module per non-merge commit. The pull request may contain several.
+# POLICY_HEAD_SHA is the pull request head. GitHub's checkout is a synthetic
+# merge, so the commit walk must not use that merge as the contribution.
+check_commit_modules() {
+  local base="" tip="HEAD" commit parents parent file scope scopes n saw=0
+  if [ -n "${GITHUB_ACTIONS:-}" ] && { [ -z "${POLICY_BASE_SHA:-}" ] || [ -z "${POLICY_HEAD_SHA:-}" ]; }; then
+    policy_error "GitHub Actions did not provide POLICY_BASE_SHA and POLICY_HEAD_SHA."
+    return
+  fi
+  if [ -n "${POLICY_BASE_SHA:-}" ]; then
+    base=$POLICY_BASE_SHA
+  elif [ -n "${GITHUB_BASE_REF:-}" ]; then
+    if "$GIT" rev-parse --verify --quiet "origin/${GITHUB_BASE_REF}^{commit}" >/dev/null 2>&1; then
+      base="origin/${GITHUB_BASE_REF}"
+    elif "$GIT" rev-parse --verify --quiet "${GITHUB_BASE_REF}^{commit}" >/dev/null 2>&1; then
+      base="${GITHUB_BASE_REF}"
+    fi
+  fi
+  if [ -n "${POLICY_HEAD_SHA:-}" ]; then
+    tip=$POLICY_HEAD_SHA
+  fi
+  if [ -z "$base" ]; then
+    return 0
+  fi
+  if ! "$GIT" rev-parse --verify --quiet "${base}^{commit}" >/dev/null 2>&1 \
+    || ! "$GIT" rev-parse --verify --quiet "${tip}^{commit}" >/dev/null 2>&1; then
+    policy_error "The pull request commit range ${base}...${tip} is not in this checkout."
+    return
+  fi
+  while IFS= read -r commit; do
+    [ -n "$commit" ] || continue
+    parents=$("$GIT" rev-list --parents -n 1 "$commit" 2>/dev/null || true)
+    # shellcheck disable=SC2086
+    set -- $parents
+    if [ "$#" -gt 2 ]; then
+      continue
+    fi
+    parent=${2:-}
+    scopes=" "
+    n=0
+    while IFS= read -r -d '' file; do
+      [ -n "$file" ] || continue
+      if [ -n "$parent" ]; then
+        scope=$(scope_in_revs "$file" "$commit" "$parent")
+      else
+        scope=$(scope_in_revs "$file" "$commit")
+      fi
+      [ -n "$scope" ] || scope="(unknown)"
+      case "$scopes" in
+        *" $scope "*) ;;
+        *)
+          scopes="${scopes}${scope} "
+          n=$((n + 1))
+          ;;
+      esac
+    done < <("$GIT" diff-tree --no-commit-id --name-only -z -r "$commit")
+    saw=1
+    if [ "$n" -eq 0 ]; then
+      policy_error "Commit ${commit} does not change a file."
+    elif [ "$n" -gt 1 ]; then
+      policy_error "Commit ${commit} changes more than one module (${scopes# }). Split that commit. The pull request can still contain both modules."
+    fi
+  done < <("$GIT" rev-list --no-merges --reverse --right-only "${base}...${tip}" 2>/dev/null || true)
+  if [ -n "${GITHUB_ACTIONS:-}" ] && [ "$saw" -eq 0 ] && grep -q '[^[:space:]]' "$FILES_FILE"; then
+    policy_error "The commit range ${base}...${tip} has no contribution commits, but the pull request changes files."
+  fi
+}
+
+check_commit_modules
 
 if [ "$errors" -gt 0 ]; then
   printf 'PR policy failed with %s error(s) and %s warning(s).\n' "$errors" "$warnings" >&2

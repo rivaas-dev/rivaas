@@ -4,10 +4,11 @@ on:
   pull_request:
     types: [opened, edited, synchronize, reopened, ready_for_review]
 
-# Read the pull request payload and file list only.
+# Read the pull request payload and the file list. Commit checks use the pull
+# request base and head from the event, not GitHub's synthetic merge commit.
+# A pull request may change more than one module. Each non-merge commit must stay in one.
 # Do not write, and do not check out a privileged workflow to run contributor code.
-# The job can check merged pull requests, published tags, and go.mod versions.
-# Closing the parent issue stays a maintainer decision.
+# Closing the issue stays a maintainer decision. This job does not publish a module.
 permissions:
   contents: read
   pull-requests: read
@@ -35,6 +36,8 @@ jobs:
       - name: Validate pull request metadata
         env:
           GH_TOKEN: ${{ github.token }}
+          POLICY_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          POLICY_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
           title=$(jq -r '.pull_request.title' "$GITHUB_EVENT_PATH")

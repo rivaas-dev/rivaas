@@ -218,8 +218,6 @@ $mod,$version,$commit_count"
       echo "$table_data" | $gum table --print --border.foreground ${lib.colors.accent1}
       echo ""
 
-      # Multi-select: Space to toggle, Enter to confirm
-      $gum style --faint "Use Space to select, Enter to confirm"
       selected=$($gum choose --no-limit --header "Select modules to release:" $modules_needing_release)
 
       if [ -z "$selected" ]; then

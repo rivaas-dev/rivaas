@@ -1,36 +1,102 @@
-<!-- Title: <module>: <description> or contrib: <description>. Example: app: add generic bind methods. -->
+<!--
+Title: one short sentence for the whole contribution.
+A title that covers more than one module does not start with one module name and a colon.
+Do not use an em dash. Use a period, a comma, a colon, or parentheses.
+-->
 
 # Summary
 
-<!-- Briefly describe what changed and why. -->
+<!--
+What changed, and why, in a few sentences.
+Name the behavior a caller can observe.
+Do not repeat the title, and do not use an em dash.
+-->
 
 ## Related Issue
 
 Refs #
 
-<!-- If this PR completes its own sub-issue, use Closes #<number>. -->
-<!-- Do not use Fixes or Closes on the parent issue from an intermediate PR. -->
-<!-- Maintenance with no issue: replace the Refs line with "No related issue (maintenance)." -->
+<!--
+Use Closes #<number> only when this pull request finishes that issue.
+Otherwise keep Refs.
+Maintenance with no issue: replace the Refs line with "No related issue (maintenance)."
+An empty "Refs #" is not enough.
+-->
 
-## Module Scope
+## Modules
 
-**Module:**
+**Modules:**
 
-**Breaking changes:** No
+<!--
+List every module this pull request changes, separated by commas.
+Use contrib for repository-wide files such as scripts, workflows, and docs.
+Example and benchmark directories belong to the parent module.
+Do not describe the breaking changes in this section.
+-->
+
+## Breaking Changes
+
+<!--
+List every breaking public API or behavioral change as its own bullet.
+
+For more than one module, group the bullets under a third-level heading
+that names the module in inline code. Each change is its own bullet, for
+example: `ExportedName` changed, and who it affects.
+
+Use inline code for functions, methods, types, fields, options, and config values.
+Describe source changes and observable behavior. An internal rewrite is not
+breaking unless a caller can notice it.
+
+When a caller must do something, add one GitHub TIP alert after that module's
+bullets. Keep the alert outside the list:
+
+> [!TIP]
+> **Migration**
+>
+> Describe the required migration.
+
+One instruction is a short paragraph. Several instructions are bullets inside
+the same alert. Name the API or behavior in each instruction.
+Use one Migration heading. Do not nest the alert under a bullet.
+Do not add an alert that has no guidance.
+Do not use MkDocs admonitions such as "!!! tip".
+Do not use an em dash.
+
+If nothing breaks, write exactly:
+
+None.
+
+Write None. only after the diff shows that callers stay compatible.
+If the diff does not settle that, say what is still uncertain.
+-->
 
 ## Dependencies
 
 **Depends on:** None
 
-<!-- Name the pull request and, for a Go module, the published tag. Example: #8 binding/v0.4.0 -->
+<!--
+None is correct when this pull request does not wait on another pull request.
+Name the other pull request when it does.
+A module release tag is a later step and is not a dependency here.
+-->
 
 ## Testing
 
-<!-- List relevant tests and their results. -->
+<!--
+Say what was run and what the result was.
+If nothing was run, write "Tests were not run."
+Do not report a pass, coverage, or a CI result that was not observed.
+-->
 
 ## Checklist
+
+<!--
+Check an item only when it is true.
+Leave "Relevant tests pass" unchecked when tests were not run.
+The other items can be checked when the body and the commits show the evidence.
+-->
 
 - [ ] Relevant tests pass.
 - [ ] Changes follow module boundaries and contribution guidelines.
 - [ ] Public API or behavior changes are documented.
-- [ ] Dependency and breaking-change impacts are identified, if applicable.
+- [ ] Breaking changes are described, if any.

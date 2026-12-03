@@ -475,7 +475,8 @@ selection_is_safe() {
 }
 
 # Stage and commit only the given paths.
-# Previously staged paths that are not listed stay staged, including partial hunks.
+# A missing path is recorded as a deletion. Previously staged paths that are
+# not listed stay staged.
 commit_paths() {
   local msgfile="$1"
   shift
@@ -487,7 +488,21 @@ commit_paths() {
     ui_error "Commit message file is missing"
     return 1
   fi
-  "$GIT" add -- "$@"
+  local path
+  local -a present=() missing=()
+  for path in "$@"; do
+    if [ -e "$path" ] || [ -L "$path" ]; then
+      present+=("$path")
+    else
+      missing+=("$path")
+    fi
+  done
+  if [ "${#present[@]}" -gt 0 ]; then
+    "$GIT" add -- "${present[@]}" || return 1
+  fi
+  if [ "${#missing[@]}" -gt 0 ]; then
+    "$GIT" rm -q --ignore-unmatch -- "${missing[@]}" || return 1
+  fi
   "$GIT" commit -F "$msgfile" --only -- "$@"
 }
 
@@ -903,4 +918,97 @@ clean_ai_output() {
 
 strip_markdown() {
   sed '/^```/d'
+}
+
+# Drop HTML comments. A comment may span lines. The result is not rendered text.
+strip_html_comments() {
+  awk '
+    BEGIN { comment = 0 }
+    {
+      line = $0
+      out = ""
+      while (length(line) > 0) {
+        if (comment) {
+          i = index(line, "-->")
+          if (i == 0) {
+            line = ""
+            break
+          }
+          line = substr(line, i + 3)
+          comment = 0
+        } else {
+          i = index(line, "<!--")
+          if (i == 0) {
+            out = out line
+            line = ""
+            break
+          }
+          out = out substr(line, 1, i - 1)
+          line = substr(line, i + 4)
+          comment = 1
+        }
+      }
+      if (!comment) print out
+    }
+  '
+}
+
+# Return 0 when prose outside a fenced code block contains an em dash.
+prose_has_em_dash() {
+  awk -v dash="$(printf '\342\200\224')" '
+    /^```/ { fence = !fence; next }
+    fence { next }
+    index($0, dash) { found = 1 }
+    END { exit found ? 0 : 1 }
+  '
+}
+
+# Print Breaking Changes text with HTML comments and top-level TIP alerts removed.
+breaking_prose() {
+  awk '
+    $0 == "## Breaking Changes" { grab = 1; next }
+    grab && /^## / { exit }
+    grab { print }
+  ' | strip_html_comments | awk '
+    /^>[[:space:]]*\[!TIP\]/ { skip = 1; next }
+    skip && /^>/ { next }
+    skip { skip = 0 }
+    { print }
+  '
+}
+
+# Report structural problems in GitHub TIP alerts. One word per problem.
+# empty, nested, repeated-label, missing-label, mkdocs.
+tip_alert_problems() {
+  awk '
+    function flush() {
+      if (!in_alert) return
+      if (migration == 0) print "missing-label"
+      else if (migration > 1) print "repeated-label"
+      if (content == "") print "empty"
+      in_alert = 0
+      migration = 0
+      content = ""
+    }
+    /^[[:space:]]+>[[:space:]]*\[!TIP\]/ { print "nested"; next }
+    /^-[[:space:]].*\[!TIP\]/ { print "nested"; next }
+    tolower($0) ~ /^!!![[:space:]]+(tip|info|note|warning)([[:space:]]|$)/ { print "mkdocs"; next }
+    /^>[[:space:]]*\[!TIP\][[:space:]]*$/ {
+      flush()
+      in_alert = 1
+      next
+    }
+    in_alert && /^>/ {
+      line = substr($0, 2)
+      sub(/^[[:space:]]+/, "", line)
+      if (line ~ /^\*\*Migration\*\*[[:space:]]*$/) {
+        migration++
+        next
+      }
+      if (line != "") content = content line
+      next
+    }
+    in_alert { flush() }
+    END { flush() }
+  '
 }

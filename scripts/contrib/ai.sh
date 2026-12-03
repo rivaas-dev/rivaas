@@ -1,7 +1,6 @@
 # shellcheck shell=bash
-# Shared Cursor Agent invocation for commit messages, prepare descriptions,
-# and pull request text. Source this file from bash. Prompt text stays with
-# the caller.
+# Shared Cursor Agent invocation for commit messages and pull request text.
+# Source this file from bash. Prompt text stays with the caller.
 if [ -z "${BASH_VERSION:-}" ]; then
   printf 'scripts/contrib/ai.sh must be sourced from bash\n' >&2
   return 1 2>/dev/null || exit 1

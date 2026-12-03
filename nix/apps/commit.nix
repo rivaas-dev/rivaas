@@ -195,9 +195,6 @@ in
           exit 1
         fi
       else
-      # Multi-select modules to commit (pipe newline-separated list to gum choose)
-      $gum style --faint "Use Space to select, Enter to confirm"
-      
       selected=$(echo "$modules_with_changes" | $gum choose --no-limit --header "Select modules to commit:")
       fi
       
