@@ -1,0 +1,49 @@
+# Source of truth for repository labels.
+# .github/workflows/labels.yml creates, updates, and deletes labels to match this list.
+#
+# Primary change categories: feature, enhancement, bug, documentation, dependencies.
+# breaking-change is an additional classification and may sit beside a primary category.
+# ignore-for-release is a release control. It is not a change category.
+#
+# The remaining labels are for issues and contributors. They are not release-note categories.
+
+- name: feature
+  color: "2DA44E"
+  description: Adds a capability that users could not use before.
+- name: enhancement
+  color: "39C5CF"
+  description: Improves an existing capability for users.
+- name: bug
+  color: "D73A4A"
+  description: Fixes behavior that does not work as intended.
+- name: documentation
+  color: "0969DA"
+  description: Adds or improves guides, API documentation, or examples.
+- name: dependencies
+  color: "8250DF"
+  description: Updates project dependencies.
+- name: breaking-change
+  color: "E16F24"
+  description: Introduces a backward-incompatible change to a public contract.
+- name: ignore-for-release
+  color: "6E7781"
+  description: Excludes a pull request from release notes.
+
+- name: duplicate
+  color: "cfd3d7"
+  description: This issue or pull request already exists
+- name: good first issue
+  color: "7057ff"
+  description: Good for newcomers
+- name: help wanted
+  color: "008672"
+  description: Extra attention is needed
+- name: invalid
+  color: "e4e669"
+  description: This doesn't seem right
+- name: question
+  color: "d876e3"
+  description: Further information is requested
+- name: wontfix
+  color: "ffffff"
+  description: This will not be worked on

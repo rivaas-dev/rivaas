@@ -1,0 +1,403 @@
+# Synchronize repository labels from .github/labels.yml.
+# Read the current labels, then create, update, or delete only what differs.
+
+name: Synchronize repository labels
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/labels.yml"
+      - ".github/workflows/labels.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: synchronize-repository-labels-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  sync-labels:
+    name: Synchronize labels
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # GitHub-hosted Ubuntu runners include mikefarah yq 4.
+      # https://github.com/actions/runner-images/blob/main/images/ubuntu/Ubuntu2404-Readme.md
+      # https://github.com/actions/runner-images/blob/main/images/ubuntu/Ubuntu2604-Readme.md
+      - name: Convert labels YAML to JSON
+        run: yq -o=json '.' .github/labels.yml > /tmp/labels.json
+
+      - name: Synchronize labels
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const fs = require('fs');
+
+            // GitHub rejects a name longer than 50 characters and a description longer than 100.
+            const NAME_LIMIT = 50;
+            const DESCRIPTION_LIMIT = 100;
+            const COLOR_PATTERN = /^[0-9A-Fa-f]{6}$/;
+
+            // One-to-one renames, applied with updateLabel so issues and pull requests keep
+            // the classification. The inspected inventory has none: every label that remains
+            // keeps its current name. An obsolete label that is still applied to an issue or
+            // pull request is not deleted.
+            const oneToOneRenames = [];
+
+            function isPlainObject(value) {
+              return value !== null && typeof value === 'object' && !Array.isArray(value);
+            }
+
+            function labelRef(index, label) {
+              if (label && typeof label.name === 'string' && label.name.trim() !== '') {
+                return `Label "${label.name}"`;
+              }
+              return `Label ${index + 1}`;
+            }
+
+            function validateDesired(desired) {
+              const errors = [];
+              if (!Array.isArray(desired)) {
+                errors.push('The label configuration must be a YAML list of labels.');
+                return errors;
+              }
+              if (desired.length === 0) {
+                errors.push('The label configuration is empty.');
+                return errors;
+              }
+
+              const seen = new Map();
+              desired.forEach((label, index) => {
+                const ref = labelRef(index, label);
+                if (!isPlainObject(label)) {
+                  errors.push(`${ref} must be a mapping with name, color, and description.`);
+                  return;
+                }
+
+                for (const key of Object.keys(label)) {
+                  if (key !== 'name' && key !== 'color' && key !== 'description') {
+                    errors.push(`${ref} has an unknown property "${key}".`);
+                  }
+                }
+
+                if (!Object.prototype.hasOwnProperty.call(label, 'name') || label.name == null) {
+                  errors.push(`${ref} is missing a name.`);
+                } else if (typeof label.name !== 'string') {
+                  errors.push(`${ref} name must be a string.`);
+                } else if (label.name.trim() === '') {
+                  errors.push(`${ref} has an empty name.`);
+                } else if (label.name.length > NAME_LIMIT) {
+                  errors.push(`${ref} name exceeds ${NAME_LIMIT} characters.`);
+                } else {
+                  const key = label.name.toLowerCase();
+                  if (seen.has(key)) {
+                    errors.push(`Duplicate label name "${label.name}" (also declared as "${seen.get(key)}").`);
+                  } else {
+                    seen.set(key, label.name);
+                  }
+                }
+
+                if (!Object.prototype.hasOwnProperty.call(label, 'color') || label.color == null || label.color === '') {
+                  errors.push(`${ref} is missing a color.`);
+                } else if (typeof label.color !== 'string') {
+                  errors.push(`${ref} color must be a string.`);
+                } else if (label.color.startsWith('#')) {
+                  errors.push(`${ref} color must not start with #.`);
+                } else if (!COLOR_PATTERN.test(label.color)) {
+                  errors.push(`${ref} color "${label.color}" is not a 6-digit hexadecimal value.`);
+                }
+
+                if (!Object.prototype.hasOwnProperty.call(label, 'description') || label.description == null) {
+                  errors.push(`${ref} is missing a description.`);
+                } else if (typeof label.description !== 'string') {
+                  errors.push(`${ref} description must be a string.`);
+                } else if (label.description.length > DESCRIPTION_LIMIT) {
+                  errors.push(`${ref} description exceeds ${DESCRIPTION_LIMIT} characters.`);
+                }
+              });
+
+              return errors;
+            }
+
+            function validateRenames(renames, desired) {
+              const errors = [];
+              if (!Array.isArray(renames)) {
+                return ['The rename list must be an array.'];
+              }
+
+              const desiredNames = new Set(desired.map((label) => label.name.toLowerCase()));
+              const seenFrom = new Set();
+              const seenTo = new Set();
+              renames.forEach((rename, index) => {
+                const ref = `Rename ${index + 1}`;
+                if (!isPlainObject(rename) || typeof rename.from !== 'string' || typeof rename.to !== 'string') {
+                  errors.push(`${ref} must have string from and to names.`);
+                  return;
+                }
+                if (rename.from.trim() === '' || rename.to.trim() === '') {
+                  errors.push(`${ref} has an empty name.`);
+                  return;
+                }
+
+                const fromKey = rename.from.toLowerCase();
+                const toKey = rename.to.toLowerCase();
+                if (fromKey === toKey) {
+                  errors.push(`${ref} renames "${rename.from}" to itself.`);
+                }
+                if (seenFrom.has(fromKey)) {
+                  errors.push(`More than one rename starts at "${rename.from}".`);
+                }
+                seenFrom.add(fromKey);
+                if (seenTo.has(toKey)) {
+                  errors.push(`More than one rename targets "${rename.to}".`);
+                }
+                seenTo.add(toKey);
+                if (!desiredNames.has(toKey)) {
+                  errors.push(`Rename target "${rename.to}" is not a declared label.`);
+                }
+                if (desiredNames.has(fromKey)) {
+                  errors.push(`Rename source "${rename.from}" is still a declared label.`);
+                }
+              });
+
+              return errors;
+            }
+
+            function labelChanged(current, desired) {
+              if (current.name !== desired.name) {
+                return true;
+              }
+              const currentColor = current.color == null ? '' : String(current.color);
+              if (currentColor.toLowerCase() !== desired.color.toLowerCase()) {
+                return true;
+              }
+              const currentDescription = current.description == null ? '' : String(current.description);
+              return currentDescription !== desired.description;
+            }
+
+            function planSync(desired, existing, renames) {
+              const existingByLower = new Map();
+              for (const label of existing) {
+                existingByLower.set(label.name.toLowerCase(), label);
+              }
+
+              const renameByTarget = new Map();
+              for (const rename of renames) {
+                renameByTarget.set(rename.to.toLowerCase(), rename);
+              }
+
+              const consumed = new Set();
+              const create = [];
+              const update = [];
+              const unchanged = [];
+
+              for (const desiredLabel of desired) {
+                let current = existingByLower.get(desiredLabel.name.toLowerCase());
+                const rename = renameByTarget.get(desiredLabel.name.toLowerCase());
+                if (!current && rename) {
+                  const source = existing.find((label) => label.name.toLowerCase() === rename.from.toLowerCase());
+                  if (source && !consumed.has(source.name.toLowerCase())) {
+                    current = source;
+                  }
+                }
+                if (!current) {
+                  create.push(desiredLabel);
+                  continue;
+                }
+                consumed.add(current.name.toLowerCase());
+                if (labelChanged(current, desiredLabel)) {
+                  update.push({ current, desired: desiredLabel });
+                } else {
+                  unchanged.push(desiredLabel.name);
+                }
+              }
+
+              const remove = [];
+              for (const label of existing) {
+                if (!consumed.has(label.name.toLowerCase())) {
+                  remove.push(label);
+                }
+              }
+
+              return { create, update, unchanged, remove };
+            }
+
+            function partitionDeletions(remove, associationsByName) {
+              const deletions = [];
+              const blocked = [];
+              for (const label of remove) {
+                const numbers = [...(associationsByName.get(label.name) || [])].sort((a, b) => a - b);
+                if (numbers.length > 0) {
+                  blocked.push({ name: label.name, numbers });
+                } else {
+                  deletions.push(label);
+                }
+              }
+              return { deletions, blocked };
+            }
+
+            function formatReport(result) {
+              const blocked = result.blocked || [];
+              const sections = [
+                ['Created', result.created],
+                ['Updated', result.updated],
+                ['Unchanged', result.unchanged],
+                ['Deleted', result.deleted],
+              ];
+              const lines = ['Repository label synchronization', ''];
+              for (const [title, names] of sections) {
+                lines.push(`${title}:`);
+                for (const name of names) {
+                  lines.push(`  ${name}`);
+                }
+                lines.push('');
+              }
+              if (blocked.length > 0) {
+                lines.push('Blocked:');
+                for (const item of blocked) {
+                  const refs = item.numbers.map((number) => `#${number}`).join(', ');
+                  lines.push(`  ${item.name} (${refs})`);
+                }
+                lines.push('');
+              }
+              lines.push('Summary:');
+              for (const [title, names] of sections) {
+                lines.push(`  ${`${title}:`.padEnd(11)}${names.length}`);
+              }
+              if (result.ok) {
+                lines.push('');
+                lines.push('Repository labels are synchronized.');
+              }
+              return lines.join('\n');
+            }
+
+            function configurationError(errors) {
+              return new Error(`Invalid label configuration:\n${errors.map((item) => `- ${item}`).join('\n')}`);
+            }
+
+            async function synchronize(github, context, options = {}) {
+              const readFile = options.readFile || ((path) => fs.readFileSync(path, 'utf8'));
+              const configPath = options.configPath || '/tmp/labels.json';
+              const renames = options.renames || oneToOneRenames;
+              const log = options.log || ((message) => console.log(message));
+
+              let parsed;
+              try {
+                parsed = JSON.parse(readFile(configPath));
+              } catch (error) {
+                throw new Error(`Invalid label configuration: ${error.message}`);
+              }
+
+              const errors = validateDesired(parsed);
+              if (errors.length > 0) {
+                throw configurationError(errors);
+              }
+              const renameErrors = validateRenames(renames, parsed);
+              if (renameErrors.length > 0) {
+                throw configurationError(renameErrors);
+              }
+
+              const owner = context.repo.owner;
+              const repo = context.repo.repo;
+              const existing = await github.paginate(github.rest.issues.listLabelsForRepo, {
+                owner,
+                repo,
+                per_page: 100,
+              });
+              const plan = planSync(parsed, existing, renames);
+
+              const associations = new Map();
+              for (const label of plan.remove) {
+                let numbers;
+                if (options.listAssociations) {
+                  numbers = await options.listAssociations(label.name);
+                } else {
+                  const issues = await github.paginate(github.rest.issues.listForRepo, {
+                    owner,
+                    repo,
+                    state: 'all',
+                    labels: label.name,
+                    per_page: 100,
+                  });
+                  numbers = issues.map((issue) => issue.number);
+                }
+                associations.set(label.name, numbers);
+              }
+              const { deletions, blocked } = partitionDeletions(plan.remove, associations);
+
+              const created = [];
+              const updated = [];
+              const deleted = [];
+              try {
+                for (const label of plan.create) {
+                  // HTTP 422 is not treated as proof that a label already exists.
+                  await github.rest.issues.createLabel({
+                    owner,
+                    repo,
+                    name: label.name,
+                    color: label.color,
+                    description: label.description,
+                  });
+                  created.push(label.name);
+                }
+                for (const change of plan.update) {
+                  const params = {
+                    owner,
+                    repo,
+                    name: change.current.name,
+                    color: change.desired.color,
+                    description: change.desired.description,
+                  };
+                  if (change.current.name !== change.desired.name) {
+                    params.new_name = change.desired.name;
+                  }
+                  await github.rest.issues.updateLabel(params);
+                  updated.push(change.desired.name);
+                }
+                for (const label of deletions) {
+                  await github.rest.issues.deleteLabel({
+                    owner,
+                    repo,
+                    name: label.name,
+                  });
+                  deleted.push(label.name);
+                }
+              } catch (error) {
+                log(formatReport({
+                  created,
+                  updated,
+                  unchanged: plan.unchanged,
+                  deleted,
+                  blocked,
+                  ok: false,
+                }));
+                throw error;
+              }
+
+              const ok = blocked.length === 0;
+              log(formatReport({
+                created,
+                updated,
+                unchanged: plan.unchanged,
+                deleted,
+                blocked,
+                ok,
+              }));
+              if (!ok) {
+                const detail = blocked
+                  .map((item) => `${item.name} (${item.numbers.map((number) => `#${number}`).join(', ')})`)
+                  .join('; ');
+                throw new Error(`Refusing to delete labels that are still applied to issues or pull requests: ${detail}`);
+              }
+            }
+
+            await synchronize(github, context);
