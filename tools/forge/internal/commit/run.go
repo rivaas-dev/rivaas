@@ -191,10 +191,10 @@ func commitOne(job moduleCommit) (bool, error) {
 	seed := sum.Name + ": "
 	var msg Message
 	genErr := c.Spinner(func(*nabat.Spinner) error {
-		var err error
-		msg, err = job.gen(ctx, job.repo.Root(), job.ai.Model, job.ai.APIKey, prompt)
+		var draftErr error
+		msg, draftErr = job.gen(ctx, job.repo.Root(), job.ai.Model, job.ai.APIKey, prompt)
 
-		return err
+		return draftErr
 	}, nabat.WithTitle("Drafting commit message"))
 	if genErr != nil {
 		c.Error("Could not write a commit message.")

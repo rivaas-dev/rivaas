@@ -35,16 +35,6 @@ ui_gum() {
   fi
 }
 
-# Gum prompts read the keyboard. A command substitution would otherwise
-# attach the pipe, so interactive commands take the terminal explicitly.
-ui_prompt() {
-  if : </dev/tty 2>/dev/null; then
-    ui_gum "$@" </dev/tty
-  else
-    ui_gum "$@"
-  fi
-}
-
 ui_error() {
   if ui_gum style --foreground "$C_ERROR" "$*" >&2; then
     return 0
@@ -148,9 +138,18 @@ is_auxiliary_dir() {
   esac
 }
 
+# True when the directory is under tools/. Contribution tools are not
+# publishable modules.
+is_tools_dir() {
+  case "$1" in
+    tools|tools/*) return 0 ;;
+  esac
+  return 1
+}
+
 # Publishable module directories. A go.mod in an auxiliary tree or under
 # tools/ does not start a new module. A deleted go.mod still counts until
-# that deletion is committed.
+# that deletion is committed, including a deletion already in the index.
 list_publishable_modules() {
   local gomod dir
   "$FIND" . -name go.mod -type f \
@@ -160,7 +159,10 @@ list_publishable_modules() {
     ! -path '*/benchmarks/*' \
     ! -path '*/integration/*' \
     -exec dirname {} \; | sed 's|^\./||'
-  while IFS= read -r -d '' gomod; do
+  {
+    "$GIT" ls-files -d -z
+    "$GIT" diff --cached --name-only -z --diff-filter=D
+  } | while IFS= read -r -d '' gomod; do
     case "$gomod" in
       go.mod|*/go.mod) ;;
       *) continue ;;
@@ -168,11 +170,9 @@ list_publishable_modules() {
     dir=$(dirname -- "$gomod")
     [ "$dir" = "." ] && continue
     is_auxiliary_dir "$dir" && continue
-    case "/$dir/" in
-      */tools/*) continue ;;
-    esac
+    is_tools_dir "$dir" && continue
     printf '%s\n' "$dir"
-  done < <("$GIT" ls-files -d -z)
+  done
 }
 
 find_modules() {
@@ -180,111 +180,12 @@ find_modules() {
   printf '%s\n' contrib
 }
 
-# Path arguments for git log and git diff of one publishable module.
-# Example, benchmark, and integration trees belong to the parent for commits
-# and pull requests. A release does not treat those trees as the module.
-# A nested publishable module is its own release, so it is excluded here.
-module_release_paths() {
-  local mod="$1"
-  local other
-  printf '%s\n' \
-    "$mod" \
-    ":(exclude,glob)$mod/examples/**" \
-    ":(exclude,glob)$mod/**/examples/**" \
-    ":(exclude,glob)$mod/example/**" \
-    ":(exclude,glob)$mod/**/example/**" \
-    ":(exclude,glob)$mod/benchmarks/**" \
-    ":(exclude,glob)$mod/**/benchmarks/**" \
-    ":(exclude,glob)$mod/integration/**" \
-    ":(exclude,glob)$mod/**/integration/**"
-  while IFS= read -r other; do
-    [ -n "$other" ] || continue
-    case "$other" in
-      "$mod"/*)
-        printf ':(exclude)%s\n' "$other"
-        printf ':(exclude,glob)%s/**\n' "$other"
-        ;;
-    esac
-  done < <(list_publishable_modules | LC_ALL=C sort -u)
-}
-
-# Fills MODULE_PATHS from module_release_paths.
-set_module_paths() {
-  MODULE_PATHS=()
-  local line
-  while IFS= read -r line; do
-    [ -n "$line" ] || continue
-    MODULE_PATHS+=("$line")
-  done < <(module_release_paths "$1")
-}
-
-# Commit prefix used in tag and commit subjects. Modules keep their path.
-shorten_prefix() {
-  printf '%s\n' "$1"
-}
-
-# Keep commits whose prefix (the text before the first colon) names this
-# module. A contrib: commit is not a module release. Commits with no
-# colon stay, so older unscoped messages still count. History is not rewritten.
-filter_commits_by_scope() {
-  local mod="$1"
-  local short_name base_name line msg scope
-  short_name=$(shorten_prefix "$mod")
-  base_name=$(basename -- "$mod")
-  while IFS= read -r line || [ -n "$line" ]; do
-    [ -n "$line" ] || continue
-    msg=$(printf '%s\n' "$line" | sed 's/^[a-f0-9]* //')
-    if [[ "$msg" == *:* ]]; then
-      scope=${msg%%:*}
-      case "$scope" in
-        "$mod"|"$short_name"|"$base_name")
-          printf '%s\n' "$line"
-          ;;
-      esac
-    else
-      printf '%s\n' "$line"
-    fi
-  done
-  return 0
-}
-
-# Middleware lives at the repository root, so no module is excluded here.
-filter_router_commits() {
-  cat
-}
-
-# Log commits that can require a release of this module.
-# range is empty to log the history of HEAD, or a git revision such as tag..HEAD.
-module_log() {
-  local range="$1"
-  local mod="$2"
-  set_module_paths "$mod"
-  if [ -n "$range" ]; then
-    "$GIT" log --oneline "$range" -- "${MODULE_PATHS[@]}"
-  else
-    "$GIT" log --oneline HEAD -- "${MODULE_PATHS[@]}"
-  fi
-}
-
-# Same path filter as module_log, with a full hash and the subject.
-# tip is used only when range is empty.
-module_subjects() {
-  local range="$1"
-  local mod="$2"
-  local tip="${3:-HEAD}"
-  set_module_paths "$mod"
-  if [ -n "$range" ]; then
-    "$GIT" log --format='%H %s' "$range" -- "${MODULE_PATHS[@]}"
-  else
-    "$GIT" log --format='%H %s' "$tip" -- "${MODULE_PATHS[@]}"
-  fi
-}
-
 # True when this directory is a publishable module in the working tree or in HEAD.
 publishable_module_dir() {
   local dir="$1"
   [ -n "$dir" ] && [ "$dir" != "." ] || return 1
   is_auxiliary_dir "$dir" && return 1
+  is_tools_dir "$dir" && return 1
   if [ -f "$dir/go.mod" ]; then
     return 0
   fi
@@ -1134,7 +1035,7 @@ scope_in_revs() {
     return 0
   }
   while [ -n "$dir" ] && [ "$dir" != "." ] && [ "$dir" != "/" ]; do
-    if ! is_auxiliary_dir "$dir"; then
+    if ! is_auxiliary_dir "$dir" && ! is_tools_dir "$dir"; then
       if { [ "$#" -eq 0 ] || [ "${POLICY_WORKTREE:-}" = 1 ]; } && [ -f "$dir/go.mod" ]; then
         printf '%s\n' "$dir"
         return 0
@@ -1576,45 +1477,3 @@ breaking_structure_problems() {
   '
 }
 
-# One JSON object from a file. Cursor Agent sometimes wraps the object in prose.
-# Prints compact JSON. Returns non-zero when no object is present.
-read_json() {
-  local file="$1"
-  if "$JQ" -e 'type == "object"' "$file" >/dev/null 2>&1; then
-    "$JQ" -c . "$file"
-    return 0
-  fi
-  "$JQ" -e -Rs '
-    (index("{")) as $i
-    | (rindex("}")) as $j
-    | if $i == null or $j == null or $j < $i then error("no object") else .[$i:$j+1] | fromjson end
-    | select(type == "object")
-  ' "$file" 2>/dev/null
-}
-
-# Sets GH_REPO, PUSH_REMOTE, and PUSH_FORK_OWNER.
-# GH_REPO is the repository that publishes pull requests. A fork's parent wins
-# when GitHub reports one. Callers that push tags must still pick a remote
-# whose URL is that repository.
-resolve_publish_remote() {
-  local url slug json parent fork
-  load_base_context || return 1
-  [ -n "${BASE_REMOTE:-}" ] || return 1
-  [ -n "${BASE_REMOTE_SHA:-}" ] || return 1
-  url=$("$GIT" config --get "remote.${BASE_REMOTE}.url" 2>/dev/null || true)
-  [ -n "$url" ] || url=$("$GIT" remote get-url "$BASE_REMOTE" 2>/dev/null || true)
-  slug=$(slug_from_url "$url" 2>/dev/null || true)
-  [ -n "$slug" ] || return 1
-  GH_REPO=$slug
-  PUSH_REMOTE=$BASE_REMOTE
-  PUSH_FORK_OWNER=""
-  if json=$("$GH" repo view "$slug" --json nameWithOwner,isFork,parent 2>/dev/null); then
-    parent=$(printf '%s' "$json" | "$JQ" -r '.parent.nameWithOwner // empty')
-    if [ -n "$parent" ]; then
-      GH_REPO=$parent
-      fork=$(printf '%s' "$json" | "$JQ" -r '.nameWithOwner // empty')
-      PUSH_FORK_OWNER=${fork%%/*}
-    fi
-  fi
-  return 0
-}

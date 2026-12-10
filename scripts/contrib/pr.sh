@@ -113,7 +113,7 @@ confirm_create() {
     [ "${RIVAAS_CONFIRM:-}" = 1 ]
     return
   fi
-  ui_prompt confirm "$prompt"
+  ui_gum confirm "$prompt" </dev/tty
 }
 
 ask_closes() {
@@ -122,7 +122,7 @@ ask_closes() {
     [ "${RIVAAS_CLOSE:-}" = 1 ]
     return
   fi
-  ui_prompt confirm "Does this pull request fully complete issue #${issue}? No keeps Refs and leaves the issue open."
+  ui_gum confirm "Does this pull request fully complete issue #${issue}? No keeps Refs and leaves the issue open." </dev/tty
 }
 
 prompt_line() {
@@ -133,7 +133,7 @@ prompt_line() {
     printf '%s\n' "$value"
     return 0
   fi
-  edited=$(ui_prompt input --header "$label" --value "$value") || return 1
+  edited=$(ui_gum input --header "$label" --value "$value" </dev/tty) || return 1
   printf '%s\n' "$edited"
 }
 
@@ -145,7 +145,7 @@ edit_text() {
     printf '%s\n' "$value"
     return 0
   fi
-  edited=$(ui_prompt write --width 80 --height 24 --header "$label" --value "$value") || return 1
+  edited=$(ui_gum write --width 80 --height 24 --header "$label" --value "$value" </dev/tty) || return 1
   printf '%s\n' "$edited"
 }
 
@@ -154,7 +154,25 @@ gum_choose() {
   shift
   [ "$#" -gt 0 ] || return 1
   # Leave stderr on the terminal. Gum draws the chooser there.
-  ui_prompt choose --no-limit --header "$header" "$@"
+  if : </dev/tty 2>/dev/null; then
+    ui_gum choose --no-limit --header "$header" "$@" </dev/tty
+  else
+    ui_gum choose --no-limit --header "$header" "$@"
+  fi
+}
+
+read_json() {
+  local file="$1"
+  if "$JQ" -e 'type == "object"' "$file" >/dev/null 2>&1; then
+    "$JQ" -c . "$file"
+    return 0
+  fi
+  "$JQ" -e -Rs '
+    (index("{")) as $i
+    | (rindex("}")) as $j
+    | if $i == null or $j == null or $j < $i then error("no object") else .[$i:$j+1] | fromjson end
+    | select(type == "object")
+  ' "$file" 2>/dev/null
 }
 
 write_issue_state() {
@@ -194,6 +212,29 @@ issue_state() {
 
 template_file() {
   printf '%s\n' ".github/pull_request_template.md"
+}
+
+resolve_publish_remote() {
+  local url slug json parent fork
+  load_base_context || return 1
+  [ -n "${BASE_REMOTE:-}" ] || return 1
+  [ -n "${BASE_REMOTE_SHA:-}" ] || return 1
+  url=$("$GIT" config --get "remote.${BASE_REMOTE}.url" 2>/dev/null || true)
+  [ -n "$url" ] || url=$("$GIT" remote get-url "$BASE_REMOTE" 2>/dev/null || true)
+  slug=$(slug_from_url "$url" 2>/dev/null || true)
+  [ -n "$slug" ] || return 1
+  GH_REPO=$slug
+  PUSH_REMOTE=$BASE_REMOTE
+  PUSH_FORK_OWNER=""
+  if json=$("$GH" repo view "$slug" --json nameWithOwner,isFork,parent 2>/dev/null); then
+    parent=$(printf '%s' "$json" | "$JQ" -r '.parent.nameWithOwner // empty')
+    if [ -n "$parent" ]; then
+      GH_REPO=$parent
+      fork=$(printf '%s' "$json" | "$JQ" -r '.nameWithOwner // empty')
+      PUSH_FORK_OWNER=${fork%%/*}
+    fi
+  fi
+  return 0
 }
 
 pr_head_ref() {

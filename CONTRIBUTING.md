@@ -52,7 +52,7 @@ A declared dependency does not mean your current edit has to wait. A change-leve
 
 Install Go 1.27 or newer for the full workspace. `go.work` and `app/go.mod` require Go 1.27. Most other modules declare Go 1.25, so a change that stays inside one of those modules can be tested with Go 1.25. Use Go 1.27 if you build `app` or use `go.work`.
 
-You also need Git. To open a pull request from the terminal, install the [GitHub CLI](https://cli.github.com/) (`gh`) and run `gh auth login`. The GitHub website works without `gh`. `nix run .#release` needs `gh` as well, because it opens the draft release.
+You also need Git. To open a pull request from the terminal, install the [GitHub CLI](https://cli.github.com/) (`gh`) and run `gh auth login`. The GitHub website works without `gh`.
 
 Nix is the recommended way to get the same tools CI uses. From the repository root:
 
@@ -60,7 +60,7 @@ Nix is the recommended way to get the same tools CI uses. From the repository ro
 nix develop
 ```
 
-The development shell provides Go 1.27, `golangci-lint`, `git`, `gh`, `gum`, and `jq`. `nix run .#pr -- create` asks Cursor Agent for the branch name, one commit message per module, and the pull request text. That command stops when Agent is missing or its text cannot be used. `nix run .#commit` is `forge commit`. It needs a terminal. It asks Cursor Agent for a message, and you can type that message yourself. `nix run .#release` asks Agent for the release highlights and the module notes when you release at least one module. That command stops when Agent is missing or the text cannot be used. Publishing the GitHub Release stays a separate step on GitHub.
+The development shell provides Go 1.27, `golangci-lint`, `git`, `gh`, `gum`, and `jq`. `nix run .#pr -- create` asks Cursor Agent for the branch name, one commit message per module, and the pull request text. That command stops when Agent is missing or its text cannot be used. `nix run .#commit` is `forge commit`. It needs a terminal. It asks Cursor Agent for a message, and you can type that message yourself.
 
 These commands are the helpers. They are not required:
 
@@ -356,18 +356,15 @@ Release the modules a consumer needs first. Router and binding can be tagged in 
 
 ## Releases
 
-Releases are for maintainers. Contributors do not tag a module for a pull request to be reviewed or merged.
+Releases are for maintainers. Contributors do not need to tag a module for a pull request to be reviewed or merged.
 
-Rivaas has two kinds of release.
-
-A module release is an annotated Git tag. Publishing that tag is what makes the version available to `go get`. The version is semantic, `vMAJOR.MINOR.PATCH`. The tag name is the module path plus the version:
+A release is an annotated Git tag on the default branch:
 
 ```text
 router/v0.16.0
-middleware/cors/v0.4.0
 ```
 
-`nix run .#release` offers a patch, minor, major, or custom number. You choose the bump. The tool does not infer it from commit text. Only the modules you select get a new tag. The tag message starts with the module and the version:
+The version is a semantic version, `vMAJOR.MINOR.PATCH`. `nix run .#release` offers a patch, minor, major, or custom number. You choose the bump. The tool does not infer it from commit text. The tag message starts with the module and the version:
 
 ```text
 router v0.16.0
@@ -375,61 +372,17 @@ router v0.16.0
 - add configurable timeout
 ```
 
-A project release is a calendar version for the repository as a whole. It does not replace module tags, and `go get` does not use it. The version is `YYYY.M.D`. When you cut more than one project release on the same UTC day, the later ones add a micro number: `YYYY.M.D.MICRO`. The month and the day are not zero-padded. The first release of a UTC day has no micro number. The second is `.1`, and each later one is one higher. The next UTC day starts again without a micro number.
-
-```text
-2026.12.4
-2026.12.4.1
-2026.12.5
-```
-
-The repository does not set a timezone for releases, so the date is UTC. The command reads that date once per run. It chooses the next version from the `release-*` tags that already exist. It compares the numbers, not the text, and it ignores module tags and older root tags such as `v1.0.0`.
-
-The project tag is annotated:
-
-```text
-release-2026.12.4
-```
-
-The message is the title, then the modules tagged in that run, in alphabetical order:
-
-```text
-Rivaas 2026.12.4
-
-Modules:
-- errors v0.8.0
-- router v0.16.0
-```
-
-Unchanged modules are not listed. If you publish no module tags, the message is only the title. The tag points at the commit you are releasing. Run the command from the published default branch, with that branch matching the remote. Signing follows your existing Git tag settings. The command does not pass `-s` or `--no-sign`.
-
 See what is unreleased:
 
 ```bash
 nix run .#release-check
 ```
 
-Prepare a release:
+Create tags interactively. The command asks before it tags, and it asks again before it pushes:
 
 ```bash
 nix run .#release
 ```
-
-You need `gh auth login`. When at least one module is included, Cursor Agent writes the highlights, the module notes, and the migration text. The command stops if Agent is missing or the text does not match [`.github/release_notes.schema.json`](.github/release_notes.schema.json). Headings, tables, and section order come from [`.github/release_template.md`](.github/release_template.md). Agent does not choose that layout.
-
-The notes list every releasable module. A module tagged in this run is New or Updated. The others are Unchanged, including a module you left unselected. A module that has never been tagged, and that you do not select, shows N/A for both versions. Compare links are ordinary GitHub links between two tags. They are not limited to that module's directory. A nested module stays separate. Files under `middleware/cors` are not counted as changes in another module.
-
-[`.github/release.yml`](.github/release.yml) is GitHub's release note configuration. The command uses it to group pull requests. A pull request is included when one of its commits is in a module you are releasing, and the same pull request is listed once.
-
-The command writes `release-notes.md` and `release-manifest.json` for the draft. It does not commit those files. It creates the module tags and the project tag, then pushes only those tags with `git push --atomic`. It opens a GitHub draft on the project tag and uploads the two files. It does not publish the release. The draft URL is printed at the end. You review the draft and publish it on GitHub.
-
-Create the draft after the project tag is on the remote. GitHub leaves a draft untagged when the tag does not exist yet, and publishing that draft does not attach your signed tag. The command pushes the tags first, then opens the draft with `gh release create --verify-tag`, so the draft uses the tag you just pushed.
-
-GitHub can freeze a published release. In the repository settings, under Releases, choose Enable release immutability before you publish if this release should keep its tag and assets. The command does not change repository settings. The protection applies to releases you publish after you turn it on. GitHub still lets you edit the title and the notes on the release page. `release-notes.md` is the copy prepared by the command, and that file is what immutability locks. Module tags stay under your control either way.
-
-Each run is independent. The command does not look for an old draft, and it does not continue a run that stopped halfway. The next calendar version comes from the project tags that exist now. If a push or a draft fails, the command stops. It does not delete tags or drafts. Clean those up yourself when you need to.
-
-You can prepare a project release when every module is already current. That run creates the project tag and the draft, and it does not add module tags.
 
 It does not run as part of `nix run .#pr`. Merging a pull request does not run it either.
 
@@ -444,14 +397,7 @@ git tag -a router/v0.16.0 -m "router v0.16.0"
 git push origin router/v0.16.0
 ```
 
-A project tag, when you cut one by hand:
-
-```bash
-git tag -a release-2026.12.4 -m "Rivaas 2026.12.4"
-git push origin release-2026.12.4
-```
-
-Open the draft on GitHub after that tag is on the remote. Confirm the tag:
+Confirm the tag on the remote:
 
 ```bash
 git ls-remote --tags origin 'router/v0.16.0'
@@ -490,9 +436,6 @@ Update your branch from the default branch and push. Do not force-push unless yo
 
 **`create` stopped halfway.**
 Progress is stored under the Git common directory in `rivaas/pr-state.json`, not on the GitHub issue. Run `nix run .#pr -- status 123`, then run `create` again. It keeps the commits it recorded. It does not amend them, and it does not delete the branch.
-
-**`nix run .#release` stopped after creating a tag.**
-The command does not delete tags or drafts. Read the error, fix the repository by hand, and run it again. The next run uses the tags that exist then. It does not resume the run that stopped.
 
 **You need to close the issue.**
 Use `Closes #123` only when the pull request finishes the issue. Close the issue yourself when the work has merged and you have checked that the feature is complete.

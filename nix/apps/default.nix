@@ -8,7 +8,7 @@ let
   examples = import ./examples.nix { inherit pkgs lib; };
   commit = import ./commit.nix { inherit pkgs lib forge; };
   pr = import ./pr.nix { inherit pkgs lib; };
-  forgeApp = import ./forge.nix { inherit forge; };
+  forgeApp = import ./forge.nix { inherit pkgs lib forge; };
 in
   # Merge all app sets together
   testing // quality // release // examples // commit // pr // forgeApp

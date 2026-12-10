@@ -55,6 +55,24 @@ jobs:
             exit 1
           fi
 
+  # tools/forge is outside go.work and outside Rivaas module coverage.
+  forge:
+    name: Forge
+    runs-on: ubuntu-latest
+    needs: [validate]
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: cachix/install-nix-action@v31
+        with:
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build forge package
+        run: nix build .#forge
+
+      - name: Format, tidy, lint, and test forge
+        run: nix run .#forge-check
+
   # Unit tests with race detector - generates coverage.out
   unit-test:
     name: Unit Tests (Race)

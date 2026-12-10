@@ -154,14 +154,32 @@ func (r *Repository) DiffUntracked(ctx context.Context, path string) (string, er
 	return "", fmt.Errorf("git diff: %w: %s", err, msg)
 }
 
-// Deleted lists paths removed from the work tree and still recorded by git.
+// Deleted lists paths removed in the work tree or already staged for deletion.
+// git ls-files -d covers unstaged work-tree removals. Staged removals from
+// git rm need diff --cached --diff-filter=D.
 func (r *Repository) Deleted(ctx context.Context) ([]string, error) {
-	out, err := r.run(ctx, nil, "ls-files", "-d", "-z")
+	unstaged, err := r.run(ctx, nil, "ls-files", "-d", "-z")
 	if err != nil {
 		return nil, err
 	}
+	staged, err := r.run(ctx, nil, "diff", "--cached", "--name-only", "-z", "--diff-filter=D")
+	if err != nil {
+		return nil, err
+	}
+	seen := make(map[string]struct{})
+	var out []string
+	for _, path := range append(splitNUL(unstaged), splitNUL(staged)...) {
+		if path == "" {
+			continue
+		}
+		if _, ok := seen[path]; ok {
+			continue
+		}
+		seen[path] = struct{}{}
+		out = append(out, path)
+	}
 
-	return splitNUL(out), nil
+	return out, nil
 }
 
 // StateFile is the pull-request state file for this checkout.

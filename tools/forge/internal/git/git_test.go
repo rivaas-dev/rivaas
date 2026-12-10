@@ -245,6 +245,18 @@ func TestHookAndSigning(t *testing.T) { //nolint:paralleltest // uses t.Setenv v
 	gitCmd(t, repo, "verify-commit", "HEAD")
 }
 
+func TestDeleted_IncludesStagedRemoval(t *testing.T) { //nolint:paralleltest // uses t.Setenv via newRepo
+	repo := newRepo(t)
+	write(t, repo, "errors/go.mod", "module example.com/errors\n\ngo 1.27.0\n")
+	write(t, repo, "errors/errors.go", "package errors\n")
+	gitCmd(t, repo, "add", ".")
+	gitCmd(t, repo, "commit", "-m", "base")
+	gitCmd(t, repo, "rm", "errors/go.mod")
+	deleted, err := open(t, repo).Deleted(t.Context())
+	require.NoError(t, err)
+	assert.Contains(t, deleted, "errors/go.mod")
+}
+
 func newRepo(t *testing.T) string {
 	t.Helper()
 	home := t.TempDir()
