@@ -20,11 +20,12 @@
 
   # Release (pink → lavender gradient)
   { name = "release-check";    category = "Release"; color = "accent3"; description = "Check for unreleased changes"; }
-  { name = "release";          category = "Release"; color = "accent3"; description = "Interactive release (create tags)"; }
+  { name = "release";          category = "Release"; color = "accent3"; description = "Prepare module tags and a draft release"; }
   { name = "run-example";      category = "Release"; color = "header";  description = "Interactive example runner"; }
 
   # Commit tools (sky blue → pale blue gradient)
-  { name = "commit";           category = "Commit Tools"; color = "accent1"; description = "Interactive commit with AI messages"; }
+  { name = "forge";            category = "Commit Tools"; color = "accent1"; description = "Commit selected module changes"; }
+  { name = "commit";           category = "Commit Tools"; color = "accent1"; description = "Alias of forge commit"; }
   { name = "commit-check";     category = "Commit Tools"; color = "accent2"; description = "Check uncommitted changes"; }
 
   # Pull requests

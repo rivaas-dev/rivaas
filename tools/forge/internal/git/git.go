@@ -1,0 +1,382 @@
+// Copyright 2026 The Rivaas Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Package git runs the git executable. Git config, signing, hooks, and the
+// index stay with git. This package does not prompt and does not call Cursor.
+package git
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+)
+
+var (
+	// ErrNotReady means the repository cannot take an ordinary commit.
+	ErrNotReady   = errors.New("the repository is not ready for a normal commit")
+	errCommitArgs = errors.New("commit needs a message and at least one path")
+)
+
+// Change is one porcelain status row.
+type Change struct {
+	XY      string
+	Path    string
+	OldPath string
+	Kind    string
+}
+
+// Repository runs git in one work tree.
+type Repository struct {
+	bin  string
+	root string
+}
+
+// Root returns the work tree root.
+func (r *Repository) Root() string {
+	if r == nil {
+		return ""
+	}
+
+	return r.root
+}
+
+// Open returns the repository that contains dir.
+// An empty dir uses the current directory.
+func Open(ctx context.Context, dir string) (*Repository, error) {
+	bin, err := exec.LookPath("git")
+	if err != nil {
+		return nil, fmt.Errorf("git: %w", err)
+	}
+	if dir == "" {
+		dir, err = os.Getwd()
+		if err != nil {
+			return nil, err
+		}
+	}
+	//nolint:gosec // G204: bin is LookPath("git")
+	cmd := exec.CommandContext(ctx, bin, "rev-parse", "--show-toplevel")
+	cmd.Dir = dir
+	cmd.Env = os.Environ()
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("git rev-parse: %w", err)
+	}
+
+	return &Repository{bin: bin, root: strings.TrimSpace(string(out))}, nil
+}
+
+func (r *Repository) run(ctx context.Context, stdin io.Reader, args ...string) ([]byte, error) {
+	stdout, stderr, err := r.exec(ctx, stdin, args...)
+	if err != nil {
+		msg := strings.TrimSpace(string(stderr))
+		if msg == "" {
+			return nil, fmt.Errorf("git %s: %w", args[0], err)
+		}
+
+		return nil, fmt.Errorf("git %s: %w: %s", args[0], err, msg)
+	}
+
+	return stdout, nil
+}
+
+func (r *Repository) exec(ctx context.Context, stdin io.Reader, args ...string) ([]byte, []byte, error) {
+	//nolint:gosec // G204: r.bin is LookPath("git"); args are built by this package
+	cmd := exec.CommandContext(ctx, r.bin, args...)
+	cmd.Dir = r.root
+	cmd.Env = os.Environ()
+	cmd.Stdin = stdin
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+
+	return stdout.Bytes(), stderr.Bytes(), err
+}
+
+// Status reads porcelain v1, including individual untracked files.
+func (r *Repository) Status(ctx context.Context) ([]Change, error) {
+	out, err := r.run(ctx, nil, "status", "--porcelain=v1", "-z", "-uall")
+	if err != nil {
+		return nil, err
+	}
+
+	return parseStatus(r.root, out), nil
+}
+
+// DiffHEAD returns the work tree diff of tracked paths against HEAD.
+func (r *Repository) DiffHEAD(ctx context.Context, paths []string) (string, error) {
+	if len(paths) == 0 {
+		return "", nil
+	}
+	args := append([]string{"--literal-pathspecs", "diff", "HEAD", "--"}, paths...)
+	out, err := r.run(ctx, nil, args...)
+	if err != nil {
+		return "", err
+	}
+
+	return string(out), nil
+}
+
+// DiffUntracked returns the diff of an untracked file.
+// Exit code 1 from git is a normal diff. A higher code is an error.
+func (r *Repository) DiffUntracked(ctx context.Context, path string) (string, error) {
+	args := []string{"--literal-pathspecs", "diff", "--no-index", "--", "/dev/null", path}
+	stdout, stderr, err := r.exec(ctx, nil, args...)
+	if err == nil {
+		return string(stdout), nil
+	}
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && exit.ExitCode() == 1 {
+		return string(stdout), nil
+	}
+	msg := strings.TrimSpace(string(stderr))
+	if msg == "" {
+		return "", fmt.Errorf("git diff: %w", err)
+	}
+
+	return "", fmt.Errorf("git diff: %w: %s", err, msg)
+}
+
+// Deleted lists paths removed from the work tree and still recorded by git.
+func (r *Repository) Deleted(ctx context.Context) ([]string, error) {
+	out, err := r.run(ctx, nil, "ls-files", "-d", "-z")
+	if err != nil {
+		return nil, err
+	}
+
+	return splitNUL(out), nil
+}
+
+// StateFile is the pull-request state file for this checkout.
+func (r *Repository) StateFile(ctx context.Context) (string, error) {
+	out, err := r.run(ctx, nil, "rev-parse", "--git-common-dir")
+	if err != nil {
+		return "", err
+	}
+	common := strings.TrimSpace(string(out))
+	if !filepath.IsAbs(common) {
+		common = filepath.Join(r.root, common)
+	}
+
+	return filepath.Join(common, "rivaas", "pr-state.json"), nil
+}
+
+// Branch returns the current branch name.
+func (r *Repository) Branch(ctx context.Context) (string, error) {
+	out, err := r.run(ctx, nil, "rev-parse", "--abbrev-ref", "HEAD")
+	if err != nil {
+		return "", err
+	}
+
+	return strings.TrimSpace(string(out)), nil
+}
+
+// Preflight reports whether a normal commit can be created.
+// A dirty tree is fine. It returns [ErrNotReady] when Git is busy with
+// another operation, or HEAD is detached.
+func (r *Repository) Preflight(ctx context.Context) error {
+	work, err := r.run(ctx, nil, "rev-parse", "--is-inside-work-tree")
+	if err != nil || strings.TrimSpace(string(work)) != "true" {
+		return ready(err)
+	}
+	bare, err := r.run(ctx, nil, "rev-parse", "--is-bare-repository")
+	if err != nil || strings.TrimSpace(string(bare)) != "false" {
+		return ready(err)
+	}
+	if _, err = r.run(ctx, nil, "symbolic-ref", "--quiet", "HEAD"); err != nil {
+		return ready(err)
+	}
+	for _, name := range []string{
+		"MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply",
+	} {
+		var out []byte
+		out, err = r.run(ctx, nil, "rev-parse", "--git-path", name)
+		if err != nil {
+			return ready(err)
+		}
+		path := strings.TrimSpace(string(out))
+		if !filepath.IsAbs(path) {
+			path = filepath.Join(r.root, path)
+		}
+		if _, statErr := os.Stat(path); statErr == nil {
+			return ready(nil)
+		}
+	}
+	changes, err := r.Status(ctx)
+	if err != nil {
+		return ready(err)
+	}
+	for _, ch := range changes {
+		if ch.Kind == "unmerged" {
+			return ready(nil)
+		}
+	}
+
+	return nil
+}
+
+func ready(err error) error {
+	if err == nil {
+		return ErrNotReady
+	}
+
+	return fmt.Errorf("%w: %w", ErrNotReady, err)
+}
+
+// CommitFiles commits message and returns the new HEAD hash.
+// add is passed to git add. commit is passed to git commit --only.
+// A rename's old path and a staged deletion belong only in commit.
+func (r *Repository) CommitFiles(ctx context.Context, message string, add, commit []string) (string, error) {
+	if strings.TrimSpace(message) == "" || len(commit) == 0 {
+		return "", errCommitArgs
+	}
+	if len(add) > 0 {
+		args := append([]string{"--literal-pathspecs", "add", "-A", "--"}, add...)
+		if _, err := r.run(ctx, nil, args...); err != nil {
+			return "", err
+		}
+	}
+	args := append([]string{"--literal-pathspecs", "commit", "--only", "-F", "-", "--"}, commit...)
+	if _, err := r.run(ctx, strings.NewReader(message), args...); err != nil {
+		return "", err
+	}
+	out, err := r.run(ctx, nil, "rev-parse", "--verify", "HEAD")
+	if err != nil {
+		return "", err
+	}
+
+	return strings.TrimSpace(string(out)), nil
+}
+
+// CommitPaths builds the add and commit path lists.
+// A staged deletion and a rename's old path are committed, not added.
+// sameOld reports whether that old path belongs to this module.
+func CommitPaths(changes []Change, sameOld func(old string) bool) (add, commit []string) {
+	for _, ch := range changes {
+		if ch.Path == "" || ch.Kind == "skip" || ch.Kind == "unmerged" {
+			continue
+		}
+		if ch.OldPath != "" && sameOld != nil && sameOld(ch.OldPath) {
+			commit = append(commit, ch.OldPath)
+		}
+		commit = append(commit, ch.Path)
+		if !stagedDeletion(ch) {
+			add = append(add, ch.Path)
+		}
+	}
+
+	return add, commit
+}
+
+func stagedDeletion(ch Change) bool {
+	return ch.XY != "" && ch.XY[0] == 'D'
+}
+
+func parseStatus(root string, data []byte) []Change {
+	recs := bytes.Split(data, []byte{0})
+	if len(recs) > 0 && len(recs[len(recs)-1]) == 0 {
+		recs = recs[:len(recs)-1]
+	}
+	var out []Change
+	for i := 0; i < len(recs); i++ {
+		rec := recs[i]
+		if len(rec) < 4 {
+			continue
+		}
+		xy := string(rec[:2])
+		path := string(rec[3:])
+		var old string
+		if renamed(xy) {
+			i++
+			if i >= len(recs) {
+				break
+			}
+			// The path that still exists is the destination. Git's -z order varies.
+			path, old = renamePaths(root, path, string(recs[i]))
+		}
+		out = append(out, Change{XY: xy, Path: path, OldPath: old, Kind: kind(xy)})
+	}
+
+	return out
+}
+
+func renamePaths(root, first, second string) (path, old string) {
+	firstExists := pathExists(filepath.Join(root, filepath.FromSlash(first)))
+	secondExists := pathExists(filepath.Join(root, filepath.FromSlash(second)))
+	if firstExists && !secondExists {
+		return first, second
+	}
+	if secondExists && !firstExists {
+		return second, first
+	}
+
+	return first, second
+}
+
+func pathExists(path string) bool {
+	_, err := os.Lstat(path)
+	return err == nil
+}
+
+func renamed(xy string) bool {
+	if len(xy) < 2 {
+		return false
+	}
+
+	return xy[0] == 'R' || xy[0] == 'C' || xy[1] == 'R' || xy[1] == 'C'
+}
+
+func kind(xy string) string {
+	switch xy {
+	case "UU", "AA", "DD", "AU", "UA", "DU", "UD":
+		return "unmerged"
+	case "??":
+		return "untracked"
+	case "AD", "  ":
+		return "skip"
+	}
+	if renamed(xy) {
+		return "renamed"
+	}
+	if len(xy) == 2 && (xy[0] == 'D' || xy[1] == 'D') {
+		return "deleted"
+	}
+	if len(xy) == 2 && xy[1] == ' ' {
+		return "staged"
+	}
+	if len(xy) == 2 && xy[0] == ' ' {
+		return "unstaged"
+	}
+
+	return "both"
+}
+
+func splitNUL(data []byte) []string {
+	recs := bytes.Split(data, []byte{0})
+	var out []string
+	for _, rec := range recs {
+		if len(rec) == 0 {
+			continue
+		}
+		out = append(out, string(rec))
+	}
+
+	return out
+}
