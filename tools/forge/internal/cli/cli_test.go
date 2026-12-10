@@ -26,7 +26,9 @@ import (
 	"nabat.dev/nabat"
 	"nabat.dev/nabat/nabattest"
 
+	"rivaas.dev/tools/forge/internal/ai"
 	"rivaas.dev/tools/forge/internal/commit"
+	"rivaas.dev/tools/forge/internal/release"
 )
 
 func TestCommitNeedsTerminal(t *testing.T) { //nolint:paralleltest // mutates execute and uses t.Setenv
@@ -40,7 +42,7 @@ func TestCommitNeedsTerminal(t *testing.T) { //nolint:paralleltest // mutates ex
 
 	called := false
 	prev := execute
-	execute = func(*nabat.Context, commit.AI) error {
+	execute = func(*nabat.Context, ai.Config) error {
 		called = true
 		return nil
 	}
@@ -62,6 +64,17 @@ func TestCommitNeedsTerminal(t *testing.T) { //nolint:paralleltest // mutates ex
 	assert.False(t, called)
 	after := strings.TrimSpace(gitCmd(t, repo, "rev-parse", "HEAD"))
 	assert.Equal(t, before, after)
+}
+
+func TestReleaseNeedsTerminal(t *testing.T) {
+	t.Parallel()
+	streams, _, _, errOut := nabattest.NewIO()
+	app := newApp(t, streams)
+	err := nabattest.Run(t, app, []string{"release"})
+	var exit *release.ExitError
+	require.ErrorAs(t, err, &exit)
+	assert.Equal(t, 2, exit.Code)
+	assert.Contains(t, errOut.String(), "forge release needs a terminal")
 }
 
 func TestRemovedFlagsAreUnknown(t *testing.T) {
@@ -87,7 +100,7 @@ func TestHelpAndVersionWithoutTerminal(t *testing.T) {
 	require.NoError(t, help.Err)
 	text := help.Stdout.String() + help.Stderr.String()
 	assert.Contains(t, text, "commit")
-	assert.NotContains(t, text, "release")
+	assert.Contains(t, text, "release")
 
 	streams, _, out, _ := nabattest.NewIO()
 	app = newApp(t, streams)
@@ -110,10 +123,10 @@ func TestHelpAndVersionWithoutTerminal(t *testing.T) {
 }
 
 func TestAIBinding(t *testing.T) { //nolint:paralleltest // mutates execute; WithEnvVars forbids Parallel
-	var got commit.AI
+	var got ai.Config
 	prev := execute
-	execute = func(_ *nabat.Context, ai commit.AI) error {
-		got = ai
+	execute = func(_ *nabat.Context, cfg ai.Config) error {
+		got = cfg
 		return nil
 	}
 	t.Cleanup(func() { execute = prev })
@@ -122,29 +135,29 @@ func TestAIBinding(t *testing.T) { //nolint:paralleltest // mutates execute; Wit
 		name string
 		args []string
 		env  map[string]string
-		want commit.AI
+		want ai.Config
 	}{
 		{
 			name: "defaults",
 			args: []string{"commit"},
-			want: commit.AI{Provider: "cursor", Model: "auto"},
+			want: ai.Config{Provider: "xai", Model: "grok-4.7"},
 		},
 		{
 			name: "flag beats the environment",
 			args: []string{"commit", "--ai-model", "gpt-5"},
 			env:  map[string]string{"RIVAAS_FORGE_AI_MODEL": "auto"},
-			want: commit.AI{Provider: "cursor", Model: "gpt-5"},
+			want: ai.Config{Provider: "xai", Model: "gpt-5", ExplicitModel: true},
 		},
 		{
 			name: "environment model",
 			args: []string{"commit"},
 			env:  map[string]string{"RIVAAS_FORGE_AI_MODEL": "gpt-5"},
-			want: commit.AI{Provider: "cursor", Model: "gpt-5"},
+			want: ai.Config{Provider: "xai", Model: "gpt-5", ExplicitModel: true},
 		},
 	}
 	for _, tt := range tests { //nolint:paralleltest // shares execute and uses WithEnvVars
 		t.Run(tt.name, func(t *testing.T) {
-			got = commit.AI{}
+			got = ai.Config{}
 			streams, _, _, _ := nabattest.NewTTYIO()
 			app := newApp(t, streams)
 			require.NoError(t, nabattest.Run(t, app, tt.args, nabattest.WithEnvVars(tt.env)))
@@ -156,19 +169,19 @@ func TestAIBinding(t *testing.T) { //nolint:paralleltest // mutates execute; Wit
 func TestAIBinding_UnknownProvider(t *testing.T) { //nolint:paralleltest // mutates execute
 	called := false
 	prev := execute
-	execute = func(*nabat.Context, commit.AI) error {
+	execute = func(*nabat.Context, ai.Config) error {
 		called = true
 		return nil
 	}
 	t.Cleanup(func() { execute = prev })
 
-	streams, _, _, errOut := nabattest.NewIO()
+	streams, _, _, _ := nabattest.NewIO()
 	app := newApp(t, streams)
-	err := nabattest.Run(t, app, []string{"commit", "--ai-provider", "openai"})
+	err := nabattest.Run(t, app, []string{"commit", "--ai-provider", "nope"})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "must be one of")
 	assert.False(t, called)
-	assert.NotContains(t, errOut.String(), "openai")
+	assert.NotContains(t, err.Error(), "nope is valid")
 }
 
 func TestAPIKeyNotPrinted(t *testing.T) {

@@ -1,0 +1,125 @@
+// Copyright 2026 The Rivaas Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package releasenotes
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestRenderExample(t *testing.T) {
+	t.Parallel()
+	raw := `{"highlights":["errors adds a sentinel for a missing field.","The application requires errors v0.8.0."],"modules":[{"name":"errors","changes":{"breaking":[],"features":["Add a sentinel for a missing field."],"enhancements":[],"fixed":[],"documentation":[],"dependencies":[]},"migration":[]},{"name":"app","changes":{"breaking":[],"features":[],"enhancements":["The application prints the validation field path."],"fixed":[],"documentation":[],"dependencies":["Require errors v0.8.0."]},"migration":[]}]}`
+	notes, err := Validate(raw, []string{"errors", "app"}, map[string]map[int]bool{
+		"errors": {},
+		"app":    {},
+	})
+	require.NoError(t, err)
+	repo := "https://github.com/rivaas-dev/rivaas"
+	got, err := Apply(notes, map[string]string{"errors": "v0.8.0", "app": "v0.22.0"}, Document{
+		Inventory: []InventoryRow{
+			{Dir: "app", Previous: "v0.21.0", Current: "v0.22.0", PrevTag: "app/v0.21.0", CurTag: "app/v0.22.0", Status: "Updated"},
+			{Dir: "errors", Previous: "v0.7.1", Current: "v0.8.0", PrevTag: "errors/v0.7.1", CurTag: "errors/v0.8.0", Status: "Updated"},
+			{Dir: "router", Previous: "v0.15.1", Current: "v0.15.1", PrevTag: "router/v0.15.1", CurTag: "router/v0.15.1", Status: "Unchanged", Group: 1},
+		},
+		Categories: exampleCategories(),
+		Pulls: []Pull{{
+			Number: 121, Title: "Print the validation field path", Author: "octocat",
+			URL: repo + "/pull/121", Category: "Enhancements",
+		}},
+		RepoURL:    repo,
+		ProjectTag: "release-2026.12.10",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, exampleMarkdown(repo), got)
+}
+
+func TestRejectsLogin(t *testing.T) {
+	t.Parallel()
+	raw := `{"highlights":["thanks @octocat"],"modules":[{"name":"errors","changes":{"breaking":[],"features":[],"enhancements":[],"fixed":[],"documentation":[],"dependencies":[]},"migration":[]}]}`
+	_, err := Validate(raw, []string{"errors"}, map[string]map[int]bool{"errors": {}})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "contributor")
+}
+
+func TestEmptyRelease(t *testing.T) {
+	t.Parallel()
+	got, err := EmptyNotes(nil, nil, "https://github.com/rivaas-dev/rivaas", "", "release-2026.12.10")
+	require.NoError(t, err)
+	assert.Contains(t, got, "No module changes in this release.")
+	assert.Contains(t, got, "No modules were released.")
+	assert.NotContains(t, got, "## New Contributors")
+}
+
+func exampleCategories() []Category {
+	return []Category{
+		{Title: "Breaking Changes", Labels: []string{"breaking-change"}},
+		{Title: "New Features", Labels: []string{"feature"}},
+		{Title: "Enhancements", Labels: []string{"enhancement"}},
+		{Title: "Bug Fixes", Labels: []string{"bug"}},
+		{Title: "Documentation", Labels: []string{"documentation"}},
+		{Title: "Dependencies", Labels: []string{"dependencies"}},
+		{Title: "Other Changes", Labels: []string{"*"}},
+	}
+}
+
+func exampleMarkdown(repo string) string {
+	return "## Highlights\n" +
+		"\n" +
+		"- errors adds a sentinel for a missing field.\n" +
+		"- The application requires errors v0.8.0.\n" +
+		"\n" +
+		"## Module Versions\n" +
+		"\n" +
+		"| Module | Previous | Current | Status | Changes |\n" +
+		"| --- | --- | --- | --- | --- |\n" +
+		"| app | [v0.21.0](" + repo + "/releases/tag/app/v0.21.0) | [v0.22.0](" + repo + "/releases/tag/app/v0.22.0) | Updated | [Compare](" + repo + "/compare/app/v0.21.0...app/v0.22.0) |\n" +
+		"| errors | [v0.7.1](" + repo + "/releases/tag/errors/v0.7.1) | [v0.8.0](" + repo + "/releases/tag/errors/v0.8.0) | Updated | [Compare](" + repo + "/compare/errors/v0.7.1...errors/v0.8.0) |\n" +
+		"| router | [v0.15.1](" + repo + "/releases/tag/router/v0.15.1) | [v0.15.1](" + repo + "/releases/tag/router/v0.15.1) | Unchanged | N/A |\n" +
+		"\n" +
+		"## Module Changes\n" +
+		"\n" +
+		"### errors v0.8.0\n" +
+		"\n" +
+		"#### New Features\n" +
+		"\n" +
+		"- Add a sentinel for a missing field.\n" +
+		"\n" +
+		"### app v0.22.0\n" +
+		"\n" +
+		"#### Enhancements\n" +
+		"\n" +
+		"- The application prints the validation field path.\n" +
+		"\n" +
+		"#### Dependencies\n" +
+		"\n" +
+		"- Require errors v0.8.0.\n" +
+		"\n" +
+		"## Migration Guide\n" +
+		"\n" +
+		"No migration required.\n" +
+		"\n" +
+		"## What's Changed\n" +
+		"\n" +
+		"### Enhancements\n" +
+		"\n" +
+		"* Print the validation field path by @octocat in " + repo + "/pull/121\n" +
+		"\n" +
+		"## Full Changelog\n" +
+		"\n" +
+		"**Full Changelog**: " + repo + "/commits/release-2026.12.10\n"
+}

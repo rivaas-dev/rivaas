@@ -1,4 +1,5 @@
-# Categories for GitHub automatically generated release notes.
+# Categories and order for forge release notes.
+# The first matching label wins. ignore-for-release is left out.
 changelog:
   exclude:
     labels:

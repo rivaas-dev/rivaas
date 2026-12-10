@@ -22,6 +22,7 @@ import (
 
 	"nabat.dev/nabat"
 
+	"rivaas.dev/tools/forge/internal/ai"
 	"rivaas.dev/tools/forge/internal/discover"
 	"rivaas.dev/tools/forge/internal/git"
 )
@@ -63,7 +64,7 @@ func NotReady(err error) error {
 }
 
 // Generator drafts a commit message. Tests replace it.
-type Generator func(ctx context.Context, repo, model, apiKey, prompt string) (Message, error)
+type Generator func(ctx context.Context, prompt string) (Message, error)
 
 // UI picks modules, edits the message, and confirms the commit.
 // The zero value uses Nabat. A selection error cancels.
@@ -76,9 +77,11 @@ type UI struct {
 
 // Run commits each selected module after the message is edited and confirmed.
 // A nil gen uses [Generate]. A zero UI uses Nabat.
-func Run(c *nabat.Context, ai AI, repo *git.Repository, gen Generator, ui UI) error {
+func Run(c *nabat.Context, cfg ai.Config, repo *git.Repository, gen Generator, ui UI) error {
 	if gen == nil {
-		gen = Generate
+		gen = func(ctx context.Context, prompt string) (Message, error) {
+			return Generate(ctx, cfg, prompt)
+		}
 	}
 	ui = fillUI(ui)
 	modules, selected, err := prepareSelection(c, ui, repo)
@@ -92,7 +95,7 @@ func Run(c *nabat.Context, ai AI, repo *git.Repository, gen Generator, ui UI) er
 	created := 0
 	for i, sum := range selected {
 		ok, commitErr := commitOne(moduleCommit{
-			c: c, ai: ai, repo: repo, gen: gen, ui: ui,
+			c: c, repo: repo, gen: gen, ui: ui,
 			modules: modules, sum: sum, index: i + 1, total: len(selected),
 		})
 		if commitErr != nil {
@@ -159,7 +162,6 @@ func prepareSelection(c *nabat.Context, ui UI, repo *git.Repository) ([]string, 
 
 type moduleCommit struct {
 	c       *nabat.Context
-	ai      AI
 	repo    *git.Repository
 	gen     Generator
 	ui      UI
@@ -188,29 +190,11 @@ func commitOne(job moduleCommit) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	seed := sum.Name + ": "
-	var msg Message
-	genErr := c.Spinner(func(*nabat.Spinner) error {
-		var draftErr error
-		msg, draftErr = job.gen(ctx, job.repo.Root(), job.ai.Model, job.ai.APIKey, prompt)
-
-		return draftErr
-	}, nabat.WithTitle("Drafting commit message"))
-	if genErr != nil {
-		c.Error("Could not write a commit message.")
-		c.Error(safeErr(genErr, job.ai.APIKey).Error())
-	} else {
-		seed = Render(sum.Name, msg)
-	}
-	text, ok := editMessage(c, job.ui, sum.Name, seed)
-	if !ok {
-		return false, nil
-	}
-	accept, err := job.ui.Confirm(c, "Commit?")
+	text, ok, err := Accept(c, job.ui, sum.Name, prompt, job.gen)
 	if err != nil {
 		return false, err
 	}
-	if !accept {
+	if !ok {
 		return false, nil
 	}
 	add, commitPaths := git.CommitPaths(sum.Changes, func(old string) bool {
@@ -242,6 +226,39 @@ func listChanges(changes []git.Change) (labels, files []string) {
 	return labels, files
 }
 
+// Accept drafts, edits, and confirms one commit message.
+// ok is false when the editor is skipped or the commit is declined.
+func Accept(c *nabat.Context, ui UI, scope, prompt string, gen Generator) (string, bool, error) {
+	ui = fillUI(ui)
+	seed := scope + ": "
+	var msg Message
+	genErr := c.Spinner(func(*nabat.Spinner) error {
+		var draftErr error
+		msg, draftErr = gen(c.Context(), prompt)
+
+		return draftErr
+	}, nabat.WithTitle("Drafting commit message"))
+	if genErr != nil {
+		c.Error("Could not write a commit message.")
+		c.Error(genErr.Error())
+	} else {
+		seed = Render(scope, msg)
+	}
+	text, ok := editMessage(c, ui, scope, seed)
+	if !ok {
+		return "", false, nil
+	}
+	accept, err := ui.Confirm(c, "Commit?")
+	if err != nil {
+		return "", false, err
+	}
+	if !accept {
+		return "", false, nil
+	}
+
+	return text, true, nil
+}
+
 // editMessage returns the edited message. An editor or validation failure
 // skips the module.
 func editMessage(c *nabat.Context, ui UI, scope, seed string) (string, bool) {
@@ -262,17 +279,6 @@ func editMessage(c *nabat.Context, ui UI, scope, seed string) (string, bool) {
 	}
 
 	return strings.TrimSpace(text), true
-}
-
-func safeErr(err error, apiKey string) error {
-	if err == nil {
-		return nil
-	}
-	if apiKey != "" {
-		return errCursorFailed
-	}
-
-	return err
 }
 
 func chooseModules(c *nabat.Context, ui UI, summaries []discover.Summary) ([]discover.Summary, error) {

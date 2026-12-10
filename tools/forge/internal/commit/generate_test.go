@@ -15,72 +15,42 @@
 package commit
 
 import (
-	"os"
-	"path/filepath"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"rivaas.dev/tools/forge/internal/ai"
 )
 
-func TestGenerate_KeyStaysOutOfArgv(t *testing.T) { //nolint:paralleltest // mutates cursorBin
-	dir := t.TempDir()
-	argsFile := filepath.Join(dir, "args")
-	keyFile := filepath.Join(dir, "key")
-	script := filepath.Join(dir, "cursor-agent")
-	body := "#!/bin/sh\n" +
-		"if [ \"$1\" = status ]; then echo logged in; exit 0; fi\n" +
-		"printf '%s\\n' \"$@\" > " + argsFile + "\n" +
-		"if [ -n \"$CURSOR_API_KEY\" ]; then echo present > " + keyFile + "; fi\n" +
-		"printf '%s\\n' '{\"subject\":\"fix nil context in Store.Close\",\"body\":\"\"}'\n"
-	require.NoError(t, os.WriteFile(script, []byte(body), 0o750)) //nolint:gosec // G306: executable fake cursor-agent
-	prev := cursorBin
-	cursorBin = script
-	t.Cleanup(func() { cursorBin = prev })
-
+func TestGenerate_KeyFailureHidesDetails(t *testing.T) {
 	const secret = "super-secret-key"
-	msg, err := Generate(t.Context(), dir, "auto", secret, "prompt")
-	require.NoError(t, err)
-	assert.Equal(t, "fix nil context in Store.Close", msg.Subject)
-	args, err := os.ReadFile(argsFile) //nolint:gosec // G304: path is under t.TempDir
-	require.NoError(t, err)
-	assert.NotContains(t, string(args), secret)
-	assert.Contains(t, string(args), "--model")
-	assert.Contains(t, string(args), "auto")
-	key, err := os.ReadFile(keyFile) //nolint:gosec // G304: path is under t.TempDir
-	require.NoError(t, err)
-	assert.Equal(t, "present\n", string(key))
-}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "rejected "+secret, http.StatusUnauthorized)
+	}))
+	t.Cleanup(srv.Close)
+	useModelServer(t, srv)
 
-func TestGenerate_KeyFailureHidesStderr(t *testing.T) { //nolint:paralleltest // mutates cursorBin
-	dir := t.TempDir()
-	script := filepath.Join(dir, "cursor-agent")
-	const secret = "super-secret-key"
-	body := "#!/bin/sh\necho " + secret + " >&2\nexit 1\n"
-	require.NoError(t, os.WriteFile(script, []byte(body), 0o750)) //nolint:gosec // G306: executable fake cursor-agent
-	prev := cursorBin
-	cursorBin = script
-	t.Cleanup(func() { cursorBin = prev })
-
-	_, err := Generate(t.Context(), dir, "auto", secret, "prompt")
-	require.EqualError(t, err, "cursor-agent failed")
+	_, err := Generate(t.Context(), ai.Config{Provider: "xai", Model: "grok-4.7", APIKey: secret}, "prompt")
+	require.EqualError(t, err, "the model request failed")
 	assert.NotContains(t, err.Error(), secret)
 }
 
-func TestGenerate_NotLoggedIn(t *testing.T) { //nolint:paralleltest // mutates cursorBin
-	dir := t.TempDir()
-	script := filepath.Join(dir, "cursor-agent")
-	body := "#!/bin/sh\nif [ \"$1\" = status ]; then echo 'Not logged in'; exit 1; fi\nexit 1\n"
-	require.NoError(t, os.WriteFile(script, []byte(body), 0o750)) //nolint:gosec // G306: executable fake cursor-agent
-	prev := cursorBin
-	cursorBin = script
-	t.Cleanup(func() { cursorBin = prev })
+func TestGenerate_MissingKey(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("Generate called the model without a key")
+	}))
+	t.Cleanup(srv.Close)
+	useModelServer(t, srv)
+	t.Setenv("XAI_API_KEY", "")
 
-	_, err := Generate(t.Context(), dir, "auto", "", "prompt")
+	_, err := Generate(t.Context(), ai.Config{Provider: "xai", Model: "grok-4.7"}, "prompt")
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "not logged in")
+	assert.Contains(t, err.Error(), "XAI_API_KEY")
 }
 
 func TestRedactAndCap(t *testing.T) {
@@ -145,21 +115,23 @@ func TestParseMessage(t *testing.T) {
 	}
 }
 
-func TestGenerate_TimeoutMessage(t *testing.T) { //nolint:paralleltest // mutates cursorBin
-	dir := t.TempDir()
-	script := filepath.Join(dir, "cursor-agent")
-	body := "#!/bin/sh\nif [ \"$1\" = status ]; then echo logged in; exit 0; fi\nsleep 5\n"
-	require.NoError(t, os.WriteFile(script, []byte(body), 0o750)) //nolint:gosec // G306: executable fake cursor-agent
-	prevBin := cursorBin
-	prevTimeout := cursorTimeout
-	cursorBin = script
-	cursorTimeout = 50 * time.Millisecond
-	t.Cleanup(func() {
-		cursorBin = prevBin
-		cursorTimeout = prevTimeout
-	})
+func TestGenerate_TimeoutMessage(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		time.Sleep(time.Second)
+	}))
+	t.Cleanup(srv.Close)
+	useModelServer(t, srv)
+	prev := generateTimeout
+	generateTimeout = 20 * time.Millisecond
+	t.Cleanup(func() { generateTimeout = prev })
 
-	_, err := Generate(t.Context(), dir, "auto", "", "prompt")
+	_, err := Generate(t.Context(), ai.Config{Provider: "xai", Model: "grok-4.7", APIKey: "k"}, "prompt")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "timed out")
+	assert.NotContains(t, err.Error(), "k")
+}
+
+func useModelServer(t *testing.T, srv *httptest.Server) {
+	t.Helper()
+	t.Cleanup(ai.UseServer(srv))
 }

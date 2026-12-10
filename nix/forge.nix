@@ -1,17 +1,18 @@
-# Forge commit command. Git and Cursor Agent are on PATH. The wrapper does not
-# replace the rest of the environment, so an existing Cursor login still works.
+# Forge. Git, gh, and go are prefixed onto PATH. The wrapper does not replace
+# the rest of the environment, so SSH, signing, and hooks keep working.
 { pkgs, lib }:
 pkgs.buildGoModule {
   pname = "forge";
   version = "0.0.0";
   src = ../tools/forge;
-  vendorHash = "sha256-rciTTZqMxlWiVyur1Qf0xQPK7zH9pFIfbNd6hO4l0DU=";
+  vendorHash = "sha256-535Tqa4cKkKOwDVIe7en60gACMSB+y3QPWFv76zzDEE=";
+  # The wrapper puts go on PATH for tidy and module download.
+  allowGoReference = true;
   nativeBuildInputs = [ pkgs.makeWrapper ];
   nativeCheckInputs = [ pkgs.git ];
   postInstall = ''
     wrapProgram $out/bin/forge \
-      --prefix PATH : ${lib.makeBinPath [ pkgs.git ]} \
-      --suffix PATH : ${lib.makeBinPath [ pkgs.cursor-cli ]}
+      --prefix PATH : ${lib.makeBinPath [ pkgs.git pkgs.gh pkgs.go ]}
   '';
-  meta.description = "Commit selected module changes";
+  meta.description = "Commit selected module changes and publish a release";
 }

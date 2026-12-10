@@ -25,6 +25,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
@@ -184,6 +185,25 @@ func (r *Repository) Deleted(ctx context.Context) ([]string, error) {
 
 // StateFile is the pull-request state file for this checkout.
 func (r *Repository) StateFile(ctx context.Context) (string, error) {
+	common, err := r.commonDir(ctx)
+	if err != nil {
+		return "", err
+	}
+
+	return filepath.Join(common, "rivaas", "pr-state.json"), nil
+}
+
+// ReleaseState is the release checkpoint for this checkout.
+func (r *Repository) ReleaseState(ctx context.Context) (string, error) {
+	common, err := r.commonDir(ctx)
+	if err != nil {
+		return "", err
+	}
+
+	return filepath.Join(common, "rivaas", "forge-release.json"), nil
+}
+
+func (r *Repository) commonDir(ctx context.Context) (string, error) {
 	out, err := r.run(ctx, nil, "rev-parse", "--git-common-dir")
 	if err != nil {
 		return "", err
@@ -193,7 +213,190 @@ func (r *Repository) StateFile(ctx context.Context) (string, error) {
 		common = filepath.Join(r.root, common)
 	}
 
-	return filepath.Join(common, "rivaas", "pr-state.json"), nil
+	return common, nil
+}
+
+// Head returns the current commit.
+func (r *Repository) Head(ctx context.Context) (string, error) {
+	out, err := r.run(ctx, nil, "rev-parse", "HEAD")
+	if err != nil {
+		return "", err
+	}
+
+	return strings.TrimSpace(string(out)), nil
+}
+
+// FetchTags fetches tags and refuses a fetch that moves HEAD.
+func (r *Repository) FetchTags(ctx context.Context, remote string) error {
+	before, err := r.Head(ctx)
+	if err != nil {
+		return err
+	}
+	if _, err = r.run(ctx, nil, "fetch", remote, "--tags"); err != nil {
+		return err
+	}
+	after, err := r.Head(ctx)
+	if err != nil {
+		return err
+	}
+	if before != after {
+		return fmt.Errorf("fetch moved HEAD from %s to %s", before, after)
+	}
+
+	return nil
+}
+
+// TagExists reports whether refs/tags/name is present locally.
+func (r *Repository) TagExists(ctx context.Context, name string) (bool, error) {
+	_, _, err := r.exec(ctx, nil, "show-ref", "--verify", "--quiet", "refs/tags/"+name)
+	if err == nil {
+		return true, nil
+	}
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && exit.ExitCode() == 1 {
+		return false, nil
+	}
+
+	return false, err
+}
+
+// AnnotatedTag creates an annotated tag at sha. An existing tag is an error.
+func (r *Repository) AnnotatedTag(ctx context.Context, name, sha, message string) error {
+	exists, err := r.TagExists(ctx, name)
+	if err != nil {
+		return err
+	}
+	if exists {
+		return fmt.Errorf("tag %s already exists", name)
+	}
+	_, err = r.run(ctx, strings.NewReader(message), "tag", "-a", name, "-F", "-", sha)
+
+	return err
+}
+
+// PushAtomic pushes refspecs in one atomic push.
+func (r *Repository) PushAtomic(ctx context.Context, remote string, refspecs []string) error {
+	args := append([]string{"push", "--atomic", remote}, refspecs...)
+	_, err := r.run(ctx, nil, args...)
+
+	return err
+}
+
+// Peel returns the commit an annotated tag points at.
+func (r *Repository) Peel(ctx context.Context, tag string) (string, error) {
+	out, err := r.run(ctx, nil, "rev-parse", "--verify", tag+"^{commit}")
+	if err != nil {
+		return "", err
+	}
+
+	return strings.TrimSpace(string(out)), nil
+}
+
+// RemoteBranch returns the SHA of refs/heads/branch on remote.
+func (r *Repository) RemoteBranch(ctx context.Context, remote, branch string) (string, error) {
+	return r.remoteSHA(ctx, remote, "refs/heads/"+branch, "refs/heads/"+branch)
+}
+
+// RemotePeeled returns the tag object SHA and the peeled commit SHA.
+// An absent tag returns empty strings and a nil error.
+func (r *Repository) RemotePeeled(ctx context.Context, remote, tag string) (string, string, error) {
+	ref := "refs/tags/" + tag
+	out, err := r.run(ctx, nil, "ls-remote", remote, ref, ref+"^{}")
+	if err != nil {
+		return "", "", err
+	}
+	var tagObject, commit string
+	for line := range strings.SplitSeq(strings.TrimSpace(string(out)), "\n") {
+		if line == "" {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) != 2 {
+			continue
+		}
+		switch fields[1] {
+		case ref:
+			tagObject = fields[0]
+		case ref + "^{}":
+			commit = fields[0]
+		}
+	}
+
+	return tagObject, commit, nil
+}
+
+// Remotes returns `git remote -v`.
+func (r *Repository) Remotes(ctx context.Context) (string, error) {
+	out, err := r.run(ctx, nil, "remote", "-v")
+	if err != nil {
+		return "", err
+	}
+
+	return string(out), nil
+}
+
+// Tags lists local tag names.
+func (r *Repository) Tags(ctx context.Context) ([]string, error) {
+	out, err := r.run(ctx, nil, "tag", "--list")
+	if err != nil {
+		return nil, err
+	}
+	text := strings.TrimSpace(string(out))
+	if text == "" {
+		return nil, nil
+	}
+
+	return strings.Split(text, "\n"), nil
+}
+
+// DiffRange returns the diff of dir for a revision range such as tag..HEAD.
+func (r *Repository) DiffRange(ctx context.Context, spec, dir string) (string, error) {
+	out, err := r.run(ctx, nil, "diff", spec, "--", dir)
+	if err != nil {
+		return "", err
+	}
+
+	return string(out), nil
+}
+
+// Subjects returns commit subjects, oldest first.
+// spec is a revision range such as tag..HEAD. limit 0 means no limit.
+func (r *Repository) Subjects(ctx context.Context, spec, dir string, limit int) ([]string, error) {
+	args := []string{"log", "--format=%s", "--reverse"}
+	if limit > 0 {
+		args = append(args, "-n", strconv.Itoa(limit))
+	}
+	if spec == "" {
+		args = append(args, "HEAD")
+	} else {
+		args = append(args, spec)
+	}
+	args = append(args, "--", dir)
+	out, err := r.run(ctx, nil, args...)
+	if err != nil {
+		return nil, err
+	}
+	text := strings.TrimSpace(string(out))
+	if text == "" {
+		return nil, nil
+	}
+
+	return strings.Split(text, "\n"), nil
+}
+
+func (r *Repository) remoteSHA(ctx context.Context, remote, ref, want string) (string, error) {
+	out, err := r.run(ctx, nil, "ls-remote", remote, ref)
+	if err != nil {
+		return "", err
+	}
+	for line := range strings.SplitSeq(strings.TrimSpace(string(out)), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 2 && fields[1] == want {
+			return fields[0], nil
+		}
+	}
+
+	return "", nil
 }
 
 // Branch returns the current branch name.

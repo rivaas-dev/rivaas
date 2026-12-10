@@ -60,7 +60,7 @@ Nix is the recommended way to get the same tools CI uses. From the repository ro
 nix develop
 ```
 
-The development shell provides Go 1.27, `golangci-lint`, `git`, `gh`, `gum`, and `jq`. `nix run .#pr -- create` asks Cursor Agent for the branch name, one commit message per module, and the pull request text. That command stops when Agent is missing or its text cannot be used. `nix run .#commit` is `forge commit`. It needs a terminal. It asks Cursor Agent for a message, and you can type that message yourself.
+The development shell provides Go 1.27, `golangci-lint`, `git`, `gh`, `gum`, and `jq`. `nix run .#pr -- create` asks Cursor Agent for the branch name, one commit message per module, and the pull request text. That command stops when Agent is missing or its text cannot be used. `nix run .#commit` is `forge commit`. It needs a terminal. It asks the model for a message, and you can type that message yourself.
 
 These commands are the helpers. They are not required:
 
@@ -70,7 +70,6 @@ nix run .#forge -- commit
 nix run .#commit
 nix run .#pr -- create 123
 nix run .#pr -- status 123
-nix run .#release-check
 nix run .#release
 ```
 
@@ -195,17 +194,19 @@ Force-push only when you and the reviewer have agreed to rewrite history. The de
 - If a tool writes the message, read it. Change it when it describes the wrong thing.
 - A commit on this repository does not publish a module. Publishing is a tag, and it is a maintainer step. See [Releases](#releases).
 
-`nix run .#commit-check` lists modules with uncommitted changes. `nix run .#forge -- commit` and `nix run .#commit` walk the ones you select. Both need a terminal. Without one, the command stops before it calls Cursor Agent or changes the repository.
+`nix run .#commit-check` lists modules with uncommitted changes. `nix run .#forge -- commit` and `nix run .#commit` walk the ones you select. Both need a terminal. Without one, the command stops before it calls the model or changes the repository.
 
-Cursor Agent with the `auto` model and your existing login is the default. None of these variables are required:
+The default provider is `xai` and the default model is `grok-4.7`. You do not need to set a variable. A missing API key does not stop the command from starting. The key is read only when a message is generated. If generation fails, the editor still opens and you can type the message.
 
 ```bash
-export RIVAAS_FORGE_AI_PROVIDER=cursor
-export RIVAAS_FORGE_AI_MODEL=auto
+export RIVAAS_FORGE_AI_PROVIDER=xai
+export RIVAAS_FORGE_AI_MODEL=grok-4.7
 
-# Optional: Cursor API key
+# Optional. Also read from the provider's own variable, such as XAI_API_KEY.
 # export RIVAAS_FORGE_AI_API_KEY=...
 ```
+
+The provider can also be `openai`, `anthropic`, `google`, or `openrouter`. The word `auto` is not a model.
 
 ## Pull requests
 
@@ -372,13 +373,9 @@ router v0.16.0
 - add configurable timeout
 ```
 
-See what is unreleased:
+`nix run .#release` is `forge release`. It needs a terminal. It publishes changed modules in dependency order, then one unpublished GitHub draft. You choose each version. You type `release` before anything is tagged. A module that needs a newly published dependency gets a normal commit first, with the same edit and confirm step as `forge commit`.
 
-```bash
-nix run .#release-check
-```
-
-Create tags interactively. The command asks before it tags, and it asks again before it pushes:
+An unfinished release is recorded under the Git common directory. The next `forge release` prints that record and stops. Finish the remaining Git and GitHub work by hand, delete the file, and start again. The command does not move a tag that already exists.
 
 ```bash
 nix run .#release

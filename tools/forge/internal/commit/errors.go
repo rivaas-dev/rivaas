@@ -23,14 +23,8 @@ var (
 		"The repository is not ready for a normal commit.\nComplete the current Git operation and try again.",
 	)
 
-	errCursorFailed     = errors.New("cursor-agent failed")
-	errCursorInvalidMsg = errors.New("cursor-agent returned an invalid commit message")
-	// ErrCursorNotLoggedIn matches scripts/contrib/ai.sh.
-	//
-	//nolint:staticcheck // ST1005: user-facing shell parity
-	ErrCursorNotLoggedIn = errors.New("Cursor Agent is not logged in. Run: cursor-agent login")
-	//nolint:staticcheck // ST1005: user-facing shell parity with scripts/contrib/ai.sh
-	errCursorUnavailable = errors.New("Cursor Agent is not available.")
+	errModelFailed    = errors.New("the model request failed")
+	errInvalidMessage = errors.New("the model returned an invalid commit message")
 
 	errSubjectEmpty       = errors.New("subject is empty")
 	errSubjectOneLine     = errors.New("subject must be one line")

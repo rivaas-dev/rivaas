@@ -19,8 +19,7 @@
   { name = "update-all";       category = "Code Quality"; color = "accent5"; description = "Run \"go get -u ./...\" for all modules"; }
 
   # Release (pink → lavender gradient)
-  { name = "release-check";    category = "Release"; color = "accent3"; description = "Check for unreleased changes"; }
-  { name = "release";          category = "Release"; color = "accent3"; description = "Interactive release (create tags)"; }
+  { name = "release";          category = "Release"; color = "accent3"; description = "Alias of forge release"; }
   { name = "run-example";      category = "Release"; color = "header";  description = "Interactive example runner"; }
 
   # Commit tools (sky blue → pale blue gradient)

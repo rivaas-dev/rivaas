@@ -1,0 +1,197 @@
+// Copyright 2026 The Rivaas Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package release
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestEmptySkipsModel(t *testing.T) {
+	t.Parallel()
+	notes, err := releaseNotes(true, func() (string, error) {
+		t.Fatal("model called")
+
+		return "", nil
+	}, nil, nil, "", "release-2026.12.10")
+	require.NoError(t, err)
+	assert.Contains(t, notes, "No module changes in this release.")
+}
+
+func TestSecondEditExits(t *testing.T) {
+	t.Parallel()
+	_, err := AcceptNotes("{", []string{"app"}, map[string]map[int]bool{"app": {}}, func(string) (string, error) {
+		return "{", nil
+	})
+	var exit *ExitError
+	require.ErrorAs(t, err, &exit)
+	assert.Equal(t, 3, exit.Code)
+	assert.Contains(t, err.Error(), "Release notes were not accepted. Nothing was tagged.")
+}
+
+func TestAcceptUsesCommitPrompt(t *testing.T) {
+	t.Parallel()
+	prompt, err := DependencyPrompt("app", []string{"app/go.mod"}, "diff")
+	require.NoError(t, err)
+	assert.Contains(t, prompt, "RIVAAS_TASK=commit-message")
+}
+
+func TestCommitFailureIsUncertain(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "forge-release.json")
+	cp := &Checkpoint{Plan: Plan{Modules: []PlanModule{{
+		Dir: "app", CommitMessage: "app: update errors\n", CommitPaths: []string{"app/go.mod"}, Step: StepApproved,
+	}}}}
+	require.NoError(t, Create(path, cp.Plan))
+	loaded, err := Load(path)
+	require.NoError(t, err)
+	loaded.Plan.Modules[0].CommitMessage = "app: update errors\n"
+	loaded.Plan.Modules[0].CommitPaths = []string{"app/go.mod"}
+	err = CommitRecorded(context.Background(), failCommit{}, path, &loaded, &loaded.Plan.Modules[0])
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "may have been created")
+	assert.NotContains(t, err.Error(), "No commit was created")
+	again, err := Load(path)
+	require.NoError(t, err)
+	assert.Equal(t, StepApproved, again.Plan.Modules[0].Step)
+}
+
+func TestExistingTagStops(t *testing.T) {
+	t.Parallel()
+	err := CreateTag(context.Background(), existingTag{}, "errors/v0.8.0", "abc", "errors v0.8.0\n")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "already exists")
+}
+
+func TestPushChecksBranchAndPeeledTag(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "forge-release.json")
+	cp := Checkpoint{Plan: Plan{
+		Remote: "upstream", Branch: "main",
+		Modules: []PlanModule{{
+			Dir: "errors", Path: "rivaas.dev/errors", Version: "v0.8.0", Tag: "errors/v0.8.0", Step: StepTagged,
+		}},
+	}}
+	require.NoError(t, Create(path, cp.Plan))
+	loaded, err := Load(path)
+	require.NoError(t, err)
+	loaded.Plan.Modules[0].Step = StepTagged
+	sha := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	err = TagAndPublish(context.Background(), pushGit{branch: sha, peeled: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}, path, &loaded, &loaded.Plan.Modules[0], sha, "errors v0.8.0\n")
+	require.Error(t, err)
+	assert.NotEqual(t, StepPushed, loaded.Plan.Modules[0].Step)
+	assert.Contains(t, err.Error(), "will not push again")
+
+	err = pushConfirmed(sha, sha, sha)
+	require.NoError(t, err)
+	loaded.Plan.Modules[0].Step = StepPushed
+	assert.Equal(t, StepPushed, loaded.Plan.Modules[0].Step)
+}
+
+func TestRemoveOnlyAfterDraft(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "forge-release.json")
+	require.NoError(t, Create(path, Plan{ProjectTag: "release-2026.12.10"}))
+	cp, err := Load(path)
+	require.NoError(t, err)
+	err = FinishDraft(path, &cp, "", errors.New("draft failed"))
+	require.Error(t, err)
+	assert.True(t, Exists(path))
+}
+
+func TestCancelWritesNothing(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "forge-release.json")
+	err := begin(false, path, Plan{ProjectTag: "release-2026.12.10"})
+	require.Error(t, err)
+	assert.False(t, Exists(path))
+}
+
+func TestPreviewOmitsSum(t *testing.T) {
+	t.Parallel()
+	text := Preview(Plan{
+		Notes: "notes",
+		Modules: []PlanModule{{
+			Dir: "app", Tag: "app/v0.22.0", NeedsCommit: true, Requires: map[string]string{"rivaas.dev/errors": "v0.8.0"},
+		}},
+	}, nil)
+	assert.NotContains(t, text, "go.sum")
+	assert.Contains(t, text, "Tag message is shown after the dependency commit.")
+}
+
+func TestDownloadUsesModDownload(t *testing.T) {
+	t.Parallel()
+	var got []string
+	err := download(context.Background(), "rivaas.dev/errors", "v0.8.0", func(_ context.Context, args []string) ([]byte, error) {
+		got = args
+
+		return []byte(`{"Version":"v0.8.0"}`), nil
+	}, 1, 0)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"mod", "download", "-json", "rivaas.dev/errors@v0.8.0"}, got)
+}
+
+type failCommit struct{}
+
+func (failCommit) CommitFiles(context.Context, string, []string, []string) (string, error) {
+	return "", errors.New("commit failed")
+}
+
+func (failCommit) TagExists(context.Context, string) (bool, error)              { return false, nil }
+func (failCommit) AnnotatedTag(context.Context, string, string, string) error   { return nil }
+func (failCommit) Peel(context.Context, string) (string, error)                 { return "", nil }
+func (failCommit) PushAtomic(context.Context, string, []string) error           { return nil }
+func (failCommit) RemoteBranch(context.Context, string, string) (string, error) { return "", nil }
+func (failCommit) RemotePeeled(context.Context, string, string) (string, string, error) {
+	return "", "", nil
+}
+func (failCommit) Head(context.Context) (string, error) { return "", nil }
+
+type existingTag struct{ failCommit }
+
+func (existingTag) TagExists(context.Context, string) (bool, error) { return true, nil }
+func (existingTag) AnnotatedTag(context.Context, string, string, string) error {
+	return errors.New("git tag was called")
+}
+
+type pushGit struct {
+	failCommit
+	branch string
+	peeled string
+}
+
+func (p pushGit) TagExists(context.Context, string) (bool, error) { return false, nil }
+func (p pushGit) Peel(context.Context, string) (string, error)    { return p.branch, nil }
+func (p pushGit) RemoteBranch(context.Context, string, string) (string, error) {
+	return p.branch, nil
+}
+
+func (p pushGit) RemotePeeled(context.Context, string, string) (string, string, error) {
+	return "tag-object", p.peeled, nil
+}
+
+func TestModuleMessageBlankLine(t *testing.T) {
+	t.Parallel()
+	got, err := ModuleMessage("errors", "v0.8.0", []string{"errors: add a sentinel for a missing field"})
+	require.NoError(t, err)
+	assert.Equal(t, "errors v0.8.0\n\n- add a sentinel for a missing field\n", got)
+}

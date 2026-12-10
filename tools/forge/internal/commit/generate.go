@@ -21,13 +21,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"os/exec"
 	"regexp"
 	"strings"
 	"text/template"
 	"time"
 
+	"rivaas.dev/tools/forge/internal/ai"
 	"rivaas.dev/tools/forge/internal/git"
 
 	_ "embed"
@@ -38,69 +37,33 @@ var promptTemplate string
 
 const diffLimit = 20000
 
-// cursorTimeout is how long Generate waits for cursor-agent. Tests shorten it.
-var cursorTimeout = 60 * time.Second
+// generateTimeout is how long Generate waits for the model. Tests shorten it.
+var generateTimeout = 60 * time.Second
 
-// cursorBin is the Cursor Agent executable. Tests replace it.
-var cursorBin = "cursor-agent"
-
-// Message is the subject and body returned by Cursor Agent.
+// Message is the subject and body returned by the model.
 type Message struct {
 	Subject string `json:"subject"`
 	Body    string `json:"body"`
 }
 
-// AI is the provider, model, and optional API key bound by Nabat.
-type AI struct {
-	Provider string `nabat:"ai-provider"`
-	Model    string `nabat:"ai-model"`
-	APIKey   string `nabat:"ai-api-key"`
-}
-
-// Generate asks Cursor Agent for a commit message.
-// An empty apiKey uses the current login. A set key goes in CURSOR_API_KEY,
-// not in the arguments, and is left out of the error.
-func Generate(ctx context.Context, repo, model, apiKey, prompt string) (Message, error) {
-	if apiKey == "" {
-		if err := cursorStatus(ctx); err != nil {
-			return Message{}, err
-		}
-	}
-	ctx, cancel := context.WithTimeout(ctx, cursorTimeout)
+// Generate asks the shared model client for a commit message.
+// A set API key is left out of the returned error.
+func Generate(ctx context.Context, cfg ai.Config, prompt string) (Message, error) {
+	ctx, cancel := context.WithTimeout(ctx, generateTimeout)
 	defer cancel()
-	work, err := os.MkdirTemp("", "forge-ai-")
+	text, err := ai.Generate(ctx, cfg, prompt)
 	if err != nil {
-		return Message{}, err
-	}
-	defer func() { discardErr(os.RemoveAll(work)) }()
-	//nolint:gosec // G204: cursorBin is a fixed tool name; tests may replace it
-	cmd := exec.CommandContext(ctx, cursorBin,
-		"--mode", "ask", "--workspace", repo, "--model", model, "-p", "--output-format", "text")
-	cmd.Dir = work
-	cmd.Env = os.Environ()
-	if apiKey != "" {
-		cmd.Env = append(cmd.Env, "CURSOR_API_KEY="+apiKey)
-	}
-	cmd.Stdin = strings.NewReader(prompt)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err = cmd.Run(); err != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return Message{}, fmt.Errorf("cursor-agent timed out after %s", cursorTimeout)
+			return Message{}, fmt.Errorf("the model request timed out after %s", generateTimeout)
 		}
-		if apiKey != "" {
-			return Message{}, errCursorFailed
+		if cfg.APIKey != "" {
+			return Message{}, errModelFailed
 		}
 
-		return Message{}, fmt.Errorf("cursor-agent: %w: %s", err, strings.TrimSpace(stderr.String()))
-	}
-	msg, err := parseMessage(stdout.Bytes())
-	if err != nil {
 		return Message{}, err
 	}
 
-	return msg, nil
+	return parseMessage([]byte(text))
 }
 
 // parseMessage reads the Cursor Agent JSON object. Markdown fences and leading
@@ -108,7 +71,7 @@ func Generate(ctx context.Context, repo, model, apiKey, prompt string) (Message,
 func parseMessage(raw []byte) (Message, error) {
 	raw = bytes.TrimSpace(raw)
 	if len(raw) == 0 {
-		return Message{}, errCursorInvalidMsg
+		return Message{}, errInvalidMessage
 	}
 	if bytes.HasPrefix(raw, []byte("```")) {
 		raw = stripFence(raw)
@@ -116,14 +79,14 @@ func parseMessage(raw []byte) (Message, error) {
 	start := bytes.IndexByte(raw, '{')
 	end := bytes.LastIndexByte(raw, '}')
 	if start < 0 || end < start {
-		return Message{}, errCursorInvalidMsg
+		return Message{}, errInvalidMessage
 	}
 	var msg Message
 	if err := json.Unmarshal(raw[start:end+1], &msg); err != nil {
-		return Message{}, errCursorInvalidMsg
+		return Message{}, errInvalidMessage
 	}
 	if strings.TrimSpace(msg.Subject) == "" {
-		return Message{}, errCursorInvalidMsg
+		return Message{}, errInvalidMessage
 	}
 
 	return msg, nil
@@ -142,25 +105,6 @@ func stripFence(raw []byte) []byte {
 	}
 
 	return bytes.TrimSpace(raw)
-}
-
-func cursorStatus(ctx context.Context) error {
-	//nolint:gosec // G204: cursorBin is a fixed tool name; tests may replace it
-	cmd := exec.CommandContext(ctx, cursorBin, "status")
-	out, err := cmd.CombinedOutput()
-	text := string(out)
-	if strings.Contains(strings.ToLower(text), "not logged in") {
-		return ErrCursorNotLoggedIn
-	}
-	if err != nil {
-		if errors.Is(err, exec.ErrNotFound) {
-			return errCursorUnavailable
-		}
-
-		return fmt.Errorf("cursor-agent status: %w: %s", err, strings.TrimSpace(text))
-	}
-
-	return nil
 }
 
 // Prompt builds the commit-message prompt. The diff is capped and redacted.
@@ -201,7 +145,7 @@ func marker() (string, error) {
 	return fmt.Sprintf("M%x", raw), nil
 }
 
-// DiffText is the diff sent to Cursor Agent. Untracked file contents are
+// DiffText is the diff sent to the model. Untracked file contents are
 // included. Sensitive paths are named and not copied in.
 func DiffText(ctx context.Context, repo *git.Repository, changes []git.Change) (string, error) {
 	var tracked []string
@@ -290,6 +234,3 @@ func redact(text string) string {
 
 	return text
 }
-
-// discardErr ignores best-effort cleanup failures.
-func discardErr(error) {}

@@ -28,6 +28,7 @@ import (
 	"nabat.dev/nabat"
 	"nabat.dev/nabat/nabattest"
 
+	"rivaas.dev/tools/forge/internal/ai"
 	"rivaas.dev/tools/forge/internal/commit"
 	"rivaas.dev/tools/forge/internal/git"
 )
@@ -60,7 +61,7 @@ func TestCommitOneOfTwoModules(t *testing.T) { //nolint:paralleltest // uses t.S
 			return true, nil
 		},
 	}
-	err := commit.Run(ctx(t), commit.AI{Provider: "cursor", Model: "auto"}, open(t, repo), fixedMessage(), ui)
+	err := commit.Run(ctx(t), ai.Config{}, open(t, repo), fixedMessage(), ui)
 	require.NoError(t, err)
 	body := gitCmd(t, repo, "log", "-1", "--format=%B")
 	assert.Contains(t, body, "errors: report the field path")
@@ -78,7 +79,7 @@ func TestDeclinedConfirmCreatesNothing(t *testing.T) { //nolint:paralleltest // 
 		Edit:    func(_ *nabat.Context, _, seed string) (string, error) { return seed, nil },
 		Confirm: func(*nabat.Context, string) (bool, error) { return false, nil },
 	}
-	err := commit.Run(ctx(t), commit.AI{Model: "auto"}, open(t, repo), fixedMessage(), ui)
+	err := commit.Run(ctx(t), ai.Config{}, open(t, repo), fixedMessage(), ui)
 	require.NoError(t, err)
 	after := strings.TrimSpace(gitCmd(t, repo, "rev-parse", "HEAD"))
 	assert.Equal(t, before, after)
@@ -92,7 +93,7 @@ func TestSelectionErrorCreatesNothing(t *testing.T) { //nolint:paralleltest // u
 			return nil, errUserAborted
 		},
 	}
-	err := commit.Run(ctx(t), commit.AI{Model: "auto"}, open(t, repo), fixedMessage(), ui)
+	err := commit.Run(ctx(t), ai.Config{}, open(t, repo), fixedMessage(), ui)
 	require.EqualError(t, err, errUserAborted.Error())
 	after := strings.TrimSpace(gitCmd(t, repo, "rev-parse", "HEAD"))
 	assert.Equal(t, before, after)
@@ -108,10 +109,10 @@ func TestManualMessageAfterAIFailure(t *testing.T) { //nolint:paralleltest // us
 		},
 		Confirm: func(*nabat.Context, string) (bool, error) { return true, nil },
 	}
-	gen := func(context.Context, string, string, string, string) (commit.Message, error) {
-		return commit.Message{}, commit.ErrCursorNotLoggedIn
+	gen := func(context.Context, string) (commit.Message, error) {
+		return commit.Message{}, errors.New("the model request failed")
 	}
-	err := commit.Run(ctx(t), commit.AI{Model: "auto"}, open(t, repo), gen, ui)
+	err := commit.Run(ctx(t), ai.Config{}, open(t, repo), gen, ui)
 	require.NoError(t, err)
 	assert.Contains(t, gitCmd(t, repo, "log", "-1", "--format=%B"), "errors: report the field path")
 }
@@ -132,7 +133,7 @@ func TestPreparedBranchSkipsChooser(t *testing.T) { //nolint:paralleltest // use
 		Edit:    func(_ *nabat.Context, _, seed string) (string, error) { return seed, nil },
 		Confirm: func(*nabat.Context, string) (bool, error) { return true, nil },
 	}
-	err := commit.Run(ctx(t), commit.AI{Model: "auto"}, open(t, repo), fixedMessage(), ui)
+	err := commit.Run(ctx(t), ai.Config{}, open(t, repo), fixedMessage(), ui)
 	require.NoError(t, err)
 	assert.False(t, selected)
 	assert.Contains(t, gitCmd(t, repo, "log", "-1", "--format=%B"), "errors: report the field path")
@@ -164,14 +165,14 @@ func TestGitFailureStopsLaterModules(t *testing.T) { //nolint:paralleltest // us
 			return true, nil
 		},
 	}
-	gen := func(_ context.Context, _, _, _, prompt string) (commit.Message, error) {
+	gen := func(_ context.Context, prompt string) (commit.Message, error) {
 		if strings.Contains(prompt, "SCOPE>>>\napp\n") || strings.Contains(prompt, "SCOPE>>>\napp\r") {
 			return commit.Message{Subject: "add main"}, nil
 		}
 
 		return commit.Message{Subject: "report the field path"}, nil
 	}
-	err := commit.Run(ctx(t), commit.AI{Model: "auto"}, open(t, repo), gen, ui)
+	err := commit.Run(ctx(t), ai.Config{}, open(t, repo), gen, ui)
 	var exit *commit.ExitError
 	require.ErrorAs(t, err, &exit)
 	assert.Equal(t, 4, exit.Code)
@@ -199,7 +200,7 @@ func TestTwoModules(t *testing.T) { //nolint:paralleltest // uses t.Setenv via n
 		Confirm: func(*nabat.Context, string) (bool, error) { return true, nil },
 	}
 	n := 0
-	gen := func(context.Context, string, string, string, string) (commit.Message, error) {
+	gen := func(context.Context, string) (commit.Message, error) {
 		n++
 		if n == 1 {
 			return commit.Message{Subject: "report the field path"}, nil
@@ -207,7 +208,7 @@ func TestTwoModules(t *testing.T) { //nolint:paralleltest // uses t.Setenv via n
 
 		return commit.Message{Subject: "print the validation field path"}, nil
 	}
-	err := commit.Run(ctx(t), commit.AI{Model: "auto"}, open(t, repo), gen, ui)
+	err := commit.Run(ctx(t), ai.Config{}, open(t, repo), gen, ui)
 	require.NoError(t, err)
 	log := gitCmd(t, repo, "log", "--format=%s")
 	assert.Contains(t, log, "errors: report the field path")
@@ -215,7 +216,7 @@ func TestTwoModules(t *testing.T) { //nolint:paralleltest // uses t.Setenv via n
 }
 
 func fixedMessage() commit.Generator {
-	return func(context.Context, string, string, string, string) (commit.Message, error) {
+	return func(context.Context, string) (commit.Message, error) {
 		return commit.Message{Subject: "report the field path"}, nil
 	}
 }
