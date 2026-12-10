@@ -38,6 +38,27 @@ func Candidates(latest string) (string, string, string, error) {
 	return "v" + parsed.IncPatch().String(), "v" + parsed.IncMinor().String(), "v" + parsed.IncMajor().String(), nil
 }
 
+// Offered returns the patch, minor, and major candidates that pass the same
+// checks as a typed version. A major that the import path cannot hold is omitted.
+func Offered(latest, modulePath string) ([]versionChoice, error) {
+	patch, minor, major, err := Candidates(latest)
+	if err != nil {
+		return nil, err
+	}
+	var out []versionChoice
+	for _, item := range []versionChoice{{"patch", patch}, {"minor", minor}, {"major", major}} {
+		if _, err = ValidateCustom(item.Version, latest, modulePath); err != nil {
+			continue
+		}
+		out = append(out, item)
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("no compatible version after %s", latest)
+	}
+
+	return out, nil
+}
+
 // ValidateCustom checks a maintainer-typed version.
 // modulePath is the Go import path. latest is the current stable tag version.
 func ValidateCustom(raw, latest, modulePath string) (string, error) {

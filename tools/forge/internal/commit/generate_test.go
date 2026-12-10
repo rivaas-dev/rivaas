@@ -33,9 +33,8 @@ func TestGenerate_KeyFailureHidesDetails(t *testing.T) {
 		http.Error(w, "rejected "+secret, http.StatusUnauthorized)
 	}))
 	t.Cleanup(srv.Close)
-	useModelServer(t, srv)
 
-	_, err := Generate(t.Context(), ai.Config{Provider: "xai", Model: "grok-4.7", APIKey: secret}, "prompt")
+	_, err := Generate(t.Context(), modelConfig(srv, ai.Config{Provider: "xai", Model: "grok-4.7", APIKey: secret}), "prompt")
 	require.EqualError(t, err, "the model request failed")
 	assert.NotContains(t, err.Error(), secret)
 }
@@ -45,10 +44,9 @@ func TestGenerate_MissingKey(t *testing.T) {
 		t.Error("Generate called the model without a key")
 	}))
 	t.Cleanup(srv.Close)
-	useModelServer(t, srv)
 	t.Setenv("XAI_API_KEY", "")
 
-	_, err := Generate(t.Context(), ai.Config{Provider: "xai", Model: "grok-4.7"}, "prompt")
+	_, err := Generate(t.Context(), modelConfig(srv, ai.Config{Provider: "xai", Model: "grok-4.7"}), "prompt")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "XAI_API_KEY")
 }
@@ -56,7 +54,7 @@ func TestGenerate_MissingKey(t *testing.T) {
 func TestRedactAndCap(t *testing.T) {
 	t.Parallel()
 	in := "-----BEGIN PRIVATE KEY-----\nsecret\n-----END PRIVATE KEY-----\nAKIAIOSFODNN7EXAMPLE\n"
-	out := redact(in)
+	out := Redact(in)
 	assert.NotContains(t, out, "BEGIN PRIVATE KEY")
 	assert.NotContains(t, out, "AKIAIOSFODNN7EXAMPLE")
 	assert.Contains(t, out, "[redacted")
@@ -120,18 +118,19 @@ func TestGenerate_TimeoutMessage(t *testing.T) {
 		time.Sleep(time.Second)
 	}))
 	t.Cleanup(srv.Close)
-	useModelServer(t, srv)
 	prev := generateTimeout
 	generateTimeout = 20 * time.Millisecond
 	t.Cleanup(func() { generateTimeout = prev })
 
-	_, err := Generate(t.Context(), ai.Config{Provider: "xai", Model: "grok-4.7", APIKey: "k"}, "prompt")
+	_, err := Generate(t.Context(), modelConfig(srv, ai.Config{Provider: "xai", Model: "grok-4.7", APIKey: "k"}), "prompt")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "timed out")
 	assert.NotContains(t, err.Error(), "k")
 }
 
-func useModelServer(t *testing.T, srv *httptest.Server) {
-	t.Helper()
-	t.Cleanup(ai.UseServer(srv))
+func modelConfig(srv *httptest.Server, cfg ai.Config) ai.Config {
+	cfg.HTTP = srv.Client()
+	cfg.BaseURL = srv.URL + "/v1"
+
+	return cfg
 }

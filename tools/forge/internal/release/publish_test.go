@@ -22,6 +22,9 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"rivaas.dev/tools/forge/internal/commit"
+	"rivaas.dev/tools/forge/internal/releasenotes"
 )
 
 func TestEmptySkipsModel(t *testing.T) {
@@ -96,12 +99,13 @@ func TestPushChecksBranchAndPeeledTag(t *testing.T) {
 	require.NoError(t, err)
 	loaded.Plan.Modules[0].Step = StepTagged
 	sha := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-	err = TagAndPublish(context.Background(), pushGit{branch: sha, peeled: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}, path, &loaded, &loaded.Plan.Modules[0], sha, "errors v0.8.0\n")
+	other := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	err = TagAndPublish(context.Background(), pushGit{head: sha, remote: sha, peeled: other}, path, &loaded, &loaded.Plan.Modules[0], sha, "errors v0.8.0\n")
 	require.Error(t, err)
 	assert.NotEqual(t, StepPushed, loaded.Plan.Modules[0].Step)
 	assert.Contains(t, err.Error(), "will not push again")
 
-	err = pushConfirmed(sha, sha, sha)
+	err = pushConfirmed(sha, sha, sha, sha)
 	require.NoError(t, err)
 	loaded.Plan.Modules[0].Step = StepPushed
 	assert.Equal(t, StepPushed, loaded.Plan.Modules[0].Step)
@@ -173,20 +177,66 @@ func (existingTag) AnnotatedTag(context.Context, string, string, string) error {
 	return errors.New("git tag was called")
 }
 
+func TestIndependentModuleTag(t *testing.T) {
+	t.Parallel()
+	base := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	dep := "cccccccccccccccccccccccccccccccccccccccc"
+	err := pushConfirmed(dep, dep, base, base)
+	require.NoError(t, err)
+	err = pushConfirmed(dep, base, base, base)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "does not match")
+}
+
 type pushGit struct {
 	failCommit
-	branch string
+	head   string
+	remote string
 	peeled string
 }
 
 func (p pushGit) TagExists(context.Context, string) (bool, error) { return false, nil }
-func (p pushGit) Peel(context.Context, string) (string, error)    { return p.branch, nil }
+func (p pushGit) Head(context.Context) (string, error)            { return p.head, nil }
+func (p pushGit) Peel(context.Context, string) (string, error)    { return p.peeled, nil }
 func (p pushGit) RemoteBranch(context.Context, string, string) (string, error) {
-	return p.branch, nil
+	return p.remote, nil
 }
 
 func (p pushGit) RemotePeeled(context.Context, string, string) (string, string, error) {
 	return "tag-object", p.peeled, nil
+}
+
+func TestUniquePulls(t *testing.T) {
+	t.Parallel()
+	seen := map[int]bool{}
+	first := releasenotes.Pull{Number: 12, Title: "add a sentinel"}
+	second := releasenotes.Pull{Number: 13, Title: "update errors"}
+	var got []releasenotes.Pull
+	got = uniquePulls(got, seen, first)
+	got = uniquePulls(got, seen, first)
+	got = uniquePulls(got, seen, second)
+	assert.Equal(t, []releasenotes.Pull{first, second}, got)
+}
+
+func TestNotesPromptCarriesVersionAndRequires(t *testing.T) {
+	t.Parallel()
+	text := releasenotes.Prompt(releasenotes.PromptData{
+		Marker: "RIVAAS_DATA_test",
+		Modules: []releasenotes.PromptModule{{
+			Name:     "app",
+			Previous: "v0.21.0",
+			Version:  "v0.22.0",
+			Requires: "errors v0.8.0",
+			Commits:  "",
+			Diff:     "AKIAIOSFODNN7EXAMPLE",
+			Pulls:    "#12 add a sentinel\n",
+		}},
+	})
+	text = commit.Redact(text)
+	assert.Contains(t, text, "previous=v0.21.0")
+	assert.Contains(t, text, "version=v0.22.0")
+	assert.Contains(t, text, "errors v0.8.0")
+	assert.NotContains(t, text, "AKIAIOSFODNN7EXAMPLE")
 }
 
 func TestModuleMessageBlankLine(t *testing.T) {

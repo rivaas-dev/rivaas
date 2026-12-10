@@ -25,6 +25,8 @@ import (
 	"time"
 
 	"nabat.dev/nabat"
+
+	"rivaas.dev/tools/forge/internal/github"
 )
 
 // gitView is the Git surface a release uses. Report only reads.
@@ -32,7 +34,9 @@ import (
 // fake can fail if a report calls them.
 type gitView interface {
 	ReleaseState(ctx context.Context) (string, error)
+	Head(ctx context.Context) (string, error)
 	Peel(ctx context.Context, tag string) (string, error)
+	RemoteBranch(ctx context.Context, remote, branch string) (string, error)
 	RemotePeeled(ctx context.Context, remote, tag string) (string, string, error)
 	CommitFiles(ctx context.Context, message string, add, commit []string) (string, error)
 	AnnotatedTag(ctx context.Context, name, sha, message string) error
@@ -173,40 +177,26 @@ func Exists(path string) bool {
 // Report prints a read-only summary and returns exit code 3.
 // It does not create tags, commits, or pushes.
 func Report(c *nabat.Context, repo gitView, cp Checkpoint) error {
-	path, pathErr := repo.ReleaseState(c.Context())
+	ctx := c.Context()
+	path, pathErr := repo.ReleaseState(ctx)
 	if pathErr != nil {
 		return stop("%s", pathErr.Error())
 	}
 	c.Error(fmt.Sprintf("An unfinished release is recorded at %s.", path))
 	c.Error("Forge will not continue it.")
+	reportBranch(c, repo, cp)
 	for _, mod := range cp.Plan.Modules {
-		c.Println(fmt.Sprintf("%s %s: last confirmed step is %s.", mod.Dir, mod.Version, mod.Step))
+		c.Println(fmt.Sprintf("%s %s: confirmed step is %s.", mod.Dir, mod.Version, mod.Step))
 		if mod.Tag == "" || mod.TagSHA == "" {
+			c.Println(fmt.Sprintf("%s has no confirmed tag.", mod.Dir))
 			continue
 		}
-		peeled, err := repo.Peel(c.Context(), mod.Tag)
-		if err != nil {
-			c.Println(fmt.Sprintf("%s was recorded as tagged. The local tag was not found.", mod.Tag))
-			continue
-		}
-		if peeled == mod.TagSHA {
-			c.Println(fmt.Sprintf("%s matches %s.", mod.Tag, mod.TagSHA))
-		} else {
-			c.Println(fmt.Sprintf("%s points at %s. Forge will not move it.", mod.Tag, peeled))
-		}
-		if mod.Step == StepPushed || mod.Step == StepDownloaded {
-			_, commit, remoteErr := repo.RemotePeeled(c.Context(), cp.Plan.Remote, mod.Tag)
-			if remoteErr != nil {
-				c.Println(fmt.Sprintf("Could not read %s from %s.", mod.Tag, cp.Plan.Remote))
-				continue
-			}
-			if commit == "" {
-				c.Println(fmt.Sprintf("%s is not on %s. Do not push it again until you inspect the remote.", mod.Tag, cp.Plan.Remote))
-			} else if commit != mod.TagSHA {
-				c.Println(fmt.Sprintf("%s on %s peels to %s. Forge will not move it.", mod.Tag, cp.Plan.Remote, commit))
-			}
+		reportLocalTag(c, repo, mod)
+		if mod.Step == StepTagged || mod.Step == StepPushed || mod.Step == StepDownloaded {
+			reportRemoteTag(c, repo, cp, mod)
 		}
 	}
+	c.Println(reportDraft(ctx, cp))
 	c.Println("Remaining work:")
 	for _, mod := range cp.Plan.Modules {
 		if mod.Step != StepDownloaded {
@@ -223,6 +213,92 @@ func Report(c *nabat.Context, repo gitView, cp Checkpoint) error {
 
 	//nolint:staticcheck // ST1005: the release transcript uses this sentence.
 	return stop("%s", "Forge will not continue it.")
+}
+
+func reportBranch(c *nabat.Context, repo gitView, cp Checkpoint) {
+	head, headErr := repo.Head(c.Context())
+	branch, branchErr := repo.RemoteBranch(c.Context(), cp.Plan.Remote, cp.Plan.Branch)
+	switch {
+	case branchErr != nil:
+		c.Println(fmt.Sprintf("Remote branch %s/%s could not be read.", cp.Plan.Remote, cp.Plan.Branch))
+	case headErr != nil:
+		c.Println(fmt.Sprintf("Remote branch %s/%s is %s. Local HEAD could not be read.", cp.Plan.Remote, cp.Plan.Branch, branch))
+	case branch == head:
+		c.Println(fmt.Sprintf("Remote branch %s/%s matches local HEAD %s.", cp.Plan.Remote, cp.Plan.Branch, head))
+	default:
+		c.Println(fmt.Sprintf("Remote branch %s/%s is %s. Local HEAD is %s.", cp.Plan.Remote, cp.Plan.Branch, branch, head))
+	}
+}
+
+func reportLocalTag(c *nabat.Context, repo gitView, mod PlanModule) {
+	peeled, err := repo.Peel(c.Context(), mod.Tag)
+	if err != nil || peeled == "" {
+		c.Println(fmt.Sprintf("%s was recorded as tagged. The local tag was not found.", mod.Tag))
+
+		return
+	}
+	if peeled == mod.TagSHA {
+		c.Println(fmt.Sprintf("%s matches %s.", mod.Tag, mod.TagSHA))
+
+		return
+	}
+	c.Println(fmt.Sprintf("%s points at %s. Forge will not move it.", mod.Tag, peeled))
+}
+
+func reportRemoteTag(c *nabat.Context, repo gitView, cp Checkpoint, mod PlanModule) {
+	_, commit, err := repo.RemotePeeled(c.Context(), cp.Plan.Remote, mod.Tag)
+	if err != nil {
+		c.Println(fmt.Sprintf("Could not read %s from %s. The push result is uncertain. Forge will not push again.", mod.Tag, cp.Plan.Remote))
+
+		return
+	}
+	switch {
+	case commit == "":
+		if mod.Step == StepTagged {
+			c.Println(fmt.Sprintf("%s is not on %s. The push may not have finished. Forge will not push again.", mod.Tag, cp.Plan.Remote))
+
+			return
+		}
+		c.Println(fmt.Sprintf("%s was confirmed as pushed, but it is not on %s. Forge will not push again.", mod.Tag, cp.Plan.Remote))
+	case commit != mod.TagSHA:
+		c.Println(fmt.Sprintf("%s on %s peels to %s. Forge will not move it.", mod.Tag, cp.Plan.Remote, commit))
+	case mod.Step == StepTagged:
+		c.Println(fmt.Sprintf("%s is on %s and peels to %s. The push may have succeeded. Forge will not push again.", mod.Tag, cp.Plan.Remote, commit))
+	default:
+		c.Println(fmt.Sprintf("%s is on %s and peels to %s.", mod.Tag, cp.Plan.Remote, commit))
+	}
+}
+
+// lookupDraft reads a GitHub release without creating one. Tests replace it.
+var lookupDraft = func(ctx context.Context, tag string) string {
+	token, err := github.Token()
+	if err != nil {
+		return "GitHub draft status was not checked. No token was available."
+	}
+	client, err := github.New(token)
+	if err != nil {
+		return "GitHub draft status was not checked."
+	}
+	url, draft, ok, err := client.Lookup(ctx, tag)
+	if err != nil {
+		return fmt.Sprintf("GitHub draft status for %s could not be read.", tag)
+	}
+	if !ok {
+		return fmt.Sprintf("No GitHub release was found for %s.", tag)
+	}
+	if draft {
+		return fmt.Sprintf("GitHub draft exists at %s. Forge will not create another.", url)
+	}
+
+	return fmt.Sprintf("GitHub release %s is already published. Forge will not change it.", url)
+}
+
+func reportDraft(ctx context.Context, cp Checkpoint) string {
+	if cp.ProjectStep == "drafted" && cp.DraftURL != "" {
+		return fmt.Sprintf("GitHub draft is recorded at %s.", cp.DraftURL)
+	}
+
+	return lookupDraft(ctx, cp.Plan.ProjectTag)
 }
 
 func closeFile(f *os.File, err error) error {

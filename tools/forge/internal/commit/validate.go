@@ -23,6 +23,11 @@ import (
 
 const subjectLimit = 50
 
+var subjectVerbs = map[string]struct{}{
+	"add": {}, "fix": {}, "update": {}, "remove": {}, "simplify": {},
+	"extract": {}, "refactor": {}, "rename": {}, "move": {}, "clean": {}, "improve": {},
+}
+
 var conventionalPrefix = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9]*(\([^)]+\))?:`)
 
 // ValidateSubject checks a model subject before the module prefix is added.
@@ -56,6 +61,10 @@ func ValidateSubject(subject string) error {
 	if conventionalPrefix.MatchString(subject) {
 		return errSubjectPrefix
 	}
+	word, _, _ := strings.Cut(subject, " ")
+	if _, ok := subjectVerbs[word]; !ok {
+		return errSubjectVerb
+	}
 	for _, r := range subject {
 		if unicode.Is(unicode.So, r) {
 			return errSubjectEmoji
@@ -85,9 +94,19 @@ func Render(scope string, msg Message) string {
 	return line + "\n\n" + body
 }
 
+// ValidateDraft checks a model message before the module prefix is added.
+func ValidateDraft(msg Message, files int) error {
+	if err := ValidateSubject(strings.TrimSpace(msg.Subject)); err != nil {
+		return err
+	}
+
+	return validateBody(strings.TrimSpace(msg.Body), files)
+}
+
 // ValidateEdited checks a message after the editor. The first line must start
 // with "<scope>: " once, and the text after that prefix must pass [ValidateSubject].
-func ValidateEdited(scope, text string) error {
+// files is the number of paths in the commit. More than 5 requires a body.
+func ValidateEdited(scope, text string, files int) error {
 	text = strings.TrimSpace(text)
 	if text == "" {
 		return errMessageEmpty
@@ -96,10 +115,42 @@ func ValidateEdited(scope, text string) error {
 	if strings.Count(text, prefix) != 1 {
 		return errPrefixOnce
 	}
-	line, _, _ := strings.Cut(text, "\n")
+	line, rest, _ := strings.Cut(text, "\n")
 	if !strings.HasPrefix(line, prefix) {
 		return errPrefixFirstLine
 	}
+	if err := ValidateSubject(strings.TrimPrefix(line, prefix)); err != nil {
+		return err
+	}
 
-	return ValidateSubject(strings.TrimPrefix(line, prefix))
+	return validateBody(strings.TrimSpace(rest), files)
+}
+
+func validateBody(body string, files int) error {
+	if body == "" {
+		if files > 5 {
+			return errBodyRequired
+		}
+
+		return nil
+	}
+	lines := strings.Split(body, "\n")
+	if len(lines) > 3 {
+		return errBodyShape
+	}
+	if files > 5 && len(lines) < 2 {
+		return errBodyRequired
+	}
+	for _, line := range lines {
+		rest, ok := strings.CutPrefix(line, "- ")
+		if !ok || rest == "" {
+			return errBodyShape
+		}
+		first, _ := utf8.DecodeRuneInString(rest)
+		if !unicode.IsLower(first) || !unicode.IsLetter(first) {
+			return errBodyShape
+		}
+	}
+
+	return nil
 }

@@ -36,6 +36,16 @@ type releaseBody struct {
 	Prerelease      bool   `json:"prerelease"`
 }
 
+// Lookup reports whether a release exists for tag. It does not create one.
+func (c *Client) Lookup(ctx context.Context, tag string) (url string, draft, ok bool, err error) {
+	found, ok, err := c.find(ctx, tag)
+	if err != nil || !ok {
+		return "", false, false, err
+	}
+
+	return found.URL, found.Draft, true, nil
+}
+
 // Draft returns the URL of the unpublished release for tag.
 // A matching draft is reused. A published release or a different body or
 // target is an error. A lost POST lists once more and does not create another.

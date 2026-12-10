@@ -349,9 +349,20 @@ func (r *Repository) Tags(ctx context.Context) ([]string, error) {
 	return strings.Split(text, "\n"), nil
 }
 
+// emptyTree is the Git empty tree. A module with no previous tag is diffed against it.
+const emptyTree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
 // DiffRange returns the diff of dir for a revision range such as tag..HEAD.
+// An empty spec is the full history of dir, from the empty tree to HEAD.
 func (r *Repository) DiffRange(ctx context.Context, spec, dir string) (string, error) {
-	out, err := r.run(ctx, nil, "diff", spec, "--", dir)
+	args := []string{"diff"}
+	if spec == "" {
+		args = append(args, emptyTree, "HEAD")
+	} else {
+		args = append(args, spec)
+	}
+	args = append(args, "--", dir)
+	out, err := r.run(ctx, nil, args...)
 	if err != nil {
 		return "", err
 	}
@@ -360,9 +371,20 @@ func (r *Repository) DiffRange(ctx context.Context, spec, dir string) (string, e
 }
 
 // Subjects returns commit subjects, oldest first.
-// spec is a revision range such as tag..HEAD. limit 0 means no limit.
+// spec is a revision range such as tag..HEAD. An empty spec is every commit
+// that touches dir. limit 0 means no limit.
 func (r *Repository) Subjects(ctx context.Context, spec, dir string, limit int) ([]string, error) {
-	args := []string{"log", "--format=%s", "--reverse"}
+	return r.logFormat(ctx, "%s", spec, dir, limit)
+}
+
+// CommitIDs returns commit SHAs, oldest first, for the same range as Subjects.
+// limit 0 means no limit.
+func (r *Repository) CommitIDs(ctx context.Context, spec, dir string, limit int) ([]string, error) {
+	return r.logFormat(ctx, "%H", spec, dir, limit)
+}
+
+func (r *Repository) logFormat(ctx context.Context, format, spec, dir string, limit int) ([]string, error) {
+	args := []string{"log", "--format=" + format, "--reverse"}
 	if limit > 0 {
 		args = append(args, "-n", strconv.Itoa(limit))
 	}

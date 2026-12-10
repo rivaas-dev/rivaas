@@ -190,7 +190,7 @@ func commitOne(job moduleCommit) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	text, ok, err := Accept(c, job.ui, sum.Name, prompt, job.gen)
+	text, ok, err := Accept(c, job.ui, sum.Name, prompt, job.gen, len(files))
 	if err != nil {
 		return false, err
 	}
@@ -228,7 +228,7 @@ func listChanges(changes []git.Change) (labels, files []string) {
 
 // Accept drafts, edits, and confirms one commit message.
 // ok is false when the editor is skipped or the commit is declined.
-func Accept(c *nabat.Context, ui UI, scope, prompt string, gen Generator) (string, bool, error) {
+func Accept(c *nabat.Context, ui UI, scope, prompt string, gen Generator, files int) (string, bool, error) {
 	ui = fillUI(ui)
 	seed := scope + ": "
 	var msg Message
@@ -241,10 +241,12 @@ func Accept(c *nabat.Context, ui UI, scope, prompt string, gen Generator) (strin
 	if genErr != nil {
 		c.Error("Could not write a commit message.")
 		c.Error(genErr.Error())
+	} else if draftErr := ValidateDraft(msg, files); draftErr != nil {
+		c.Error("invalid commit message", "reason", draftErr.Error())
 	} else {
 		seed = Render(scope, msg)
 	}
-	text, ok := editMessage(c, ui, scope, seed)
+	text, ok := editMessage(c, ui, scope, seed, files)
 	if !ok {
 		return "", false, nil
 	}
@@ -261,18 +263,18 @@ func Accept(c *nabat.Context, ui UI, scope, prompt string, gen Generator) (strin
 
 // editMessage returns the edited message. An editor or validation failure
 // skips the module.
-func editMessage(c *nabat.Context, ui UI, scope, seed string) (string, bool) {
+func editMessage(c *nabat.Context, ui UI, scope, seed string, files int) (string, bool) {
 	text, err := ui.Edit(c, "Edit commit message", seed)
 	if err != nil {
 		return "", false
 	}
-	if err = ValidateEdited(scope, text); err != nil {
+	if err = ValidateEdited(scope, text, files); err != nil {
 		c.Error("invalid commit message", "reason", err.Error())
 		text, err = ui.Edit(c, "Edit commit message", text)
 		if err != nil {
 			return "", false
 		}
-		if err = ValidateEdited(scope, text); err != nil {
+		if err = ValidateEdited(scope, text, files); err != nil {
 			c.Error("skipping module", "module", scope, "reason", err.Error())
 			return "", false
 		}

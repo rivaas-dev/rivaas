@@ -53,14 +53,13 @@ func TestGenerateMissingKeyDoesNotCallHTTP(t *testing.T) {
 		t.Error("Generate made an HTTP request without a key")
 	}))
 	t.Cleanup(srv.Close)
-	useServer(t, srv)
 	for _, name := range []string{
 		"XAI_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "OPENROUTER_API_KEY",
 	} {
 		t.Setenv(name, "")
 	}
 
-	_, err := Generate(t.Context(), Config{Provider: "xai", Model: "grok-4.7"}, "prompt")
+	_, err := Generate(t.Context(), testConfig(srv, Config{Provider: "xai", Model: "grok-4.7"}), "prompt")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "--ai-api-key")
 	assert.Contains(t, err.Error(), "RIVAAS_FORGE_AI_API_KEY")
@@ -95,13 +94,12 @@ func TestXAIResponsesEndpoint(t *testing.T) {
 		}
 	}))
 	t.Cleanup(srv.Close)
-	useServer(t, srv)
 
-	text, err := Generate(t.Context(), Config{
+	text, err := Generate(t.Context(), testConfig(srv, Config{
 		Provider: "xai",
 		Model:    "grok-4.7",
 		APIKey:   secret,
-	}, "prompt")
+	}), "prompt")
 	require.NoError(t, err)
 	assert.Equal(t, "/v1/responses", path)
 	assert.Equal(t, "grok-4.7", model)
@@ -115,28 +113,22 @@ func TestGenerateScrubsKey(t *testing.T) {
 		http.Error(w, "rejected "+secret, http.StatusUnauthorized)
 	}))
 	t.Cleanup(srv.Close)
-	useServer(t, srv)
 
-	_, err := Generate(t.Context(), Config{
+	_, err := Generate(t.Context(), testConfig(srv, Config{
 		Provider: "xai",
 		Model:    "grok-4.7",
 		APIKey:   secret,
-	}, "prompt")
+	}), "prompt")
 	require.Error(t, err)
 	assert.NotContains(t, err.Error(), secret)
 	assert.Contains(t, err.Error(), "[redacted]")
 }
 
-func useServer(t *testing.T, srv *httptest.Server) {
-	t.Helper()
-	prevClient := HTTPClient
-	prevURL := XAIBaseURL
-	HTTPClient = srv.Client()
-	XAIBaseURL = srv.URL + "/v1"
-	t.Cleanup(func() {
-		HTTPClient = prevClient
-		XAIBaseURL = prevURL
-	})
+func testConfig(srv *httptest.Server, cfg Config) Config {
+	cfg.HTTP = srv.Client()
+	cfg.BaseURL = srv.URL + "/v1"
+
+	return cfg
 }
 
 const responsesBody = `{

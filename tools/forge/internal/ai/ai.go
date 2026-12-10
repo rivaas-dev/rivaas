@@ -21,9 +21,9 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"strings"
+	"time"
 
 	"charm.land/fantasy"
 	"charm.land/fantasy/providers/anthropic"
@@ -35,32 +35,22 @@ import (
 
 // Config is the provider, model, and Forge API key bound by Nabat.
 // ExplicitModel is true when the model came from a flag or RIVAAS_FORGE_AI_MODEL.
+// HTTP and BaseURL are not flags. Tests set them to point at a local server.
 type Config struct {
 	Provider      string `nabat:"ai-provider"`
 	Model         string `nabat:"ai-model"`
 	APIKey        string `nabat:"ai-api-key"`
 	ExplicitModel bool
+	HTTP          *http.Client
+	BaseURL       string
 }
 
-// HTTPClient is the client used for model requests. Nil uses the provider default.
-// Tests point it at an httptest server.
-var HTTPClient *http.Client
+const xaiBaseURL = "https://api.x.ai/v1"
 
-// XAIBaseURL is the xAI API root. Tests point it at an httptest server.
-var XAIBaseURL = "https://api.x.ai/v1"
-
-// UseServer points model requests at srv until the returned function is called.
-func UseServer(srv *httptest.Server) func() {
-	prevClient := HTTPClient
-	prevURL := XAIBaseURL
-	HTTPClient = srv.Client()
-	XAIBaseURL = srv.URL + "/v1"
-
-	return func() {
-		HTTPClient = prevClient
-		XAIBaseURL = prevURL
-	}
-}
+// Timeout is how long release-notes generation waits for the model.
+// Commit generation sets its own shorter deadline on the context.
+// Tests shorten this value.
+var Timeout = 3 * time.Minute
 
 // Model checks the provider and fills the default model.
 // It does not read an API key and does not open a connection.
@@ -95,7 +85,7 @@ func Generate(ctx context.Context, cfg Config, prompt string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	provider, err := newProvider(cfg.Provider, key)
+	provider, err := newProvider(cfg, key)
 	if err != nil {
 		return "", scrub(err, key)
 	}
@@ -157,20 +147,24 @@ func resolveKey(cfg Config) (string, error) {
 	)
 }
 
-func newProvider(provider, key string) (fantasy.Provider, error) {
-	switch provider {
+func newProvider(cfg Config, key string) (fantasy.Provider, error) {
+	switch cfg.Provider {
 	case "xai":
+		base := xaiBaseURL
+		if cfg.BaseURL != "" {
+			base = cfg.BaseURL
+		}
 		opts := []openaicompat.Option{
 			openaicompat.WithName("xai"),
-			openaicompat.WithBaseURL(XAIBaseURL),
+			openaicompat.WithBaseURL(base),
 			openaicompat.WithAPIKey(key),
 			openaicompat.WithUseResponsesAPI(),
 			openaicompat.WithResponsesAPIFunc(func(modelID string) bool {
 				return strings.HasPrefix(modelID, "grok-")
 			}),
 		}
-		if HTTPClient != nil {
-			opts = append(opts, openaicompat.WithHTTPClient(HTTPClient))
+		if cfg.HTTP != nil {
+			opts = append(opts, openaicompat.WithHTTPClient(cfg.HTTP))
 		}
 
 		return openaicompat.New(opts...)
@@ -179,8 +173,8 @@ func newProvider(provider, key string) (fantasy.Provider, error) {
 			openai.WithAPIKey(key),
 			openai.WithUseResponsesAPI(),
 		}
-		if HTTPClient != nil {
-			opts = append(opts, openai.WithHTTPClient(HTTPClient))
+		if cfg.HTTP != nil {
+			opts = append(opts, openai.WithHTTPClient(cfg.HTTP))
 		}
 
 		return openai.New(opts...)
@@ -191,7 +185,7 @@ func newProvider(provider, key string) (fantasy.Provider, error) {
 	case "openrouter":
 		return openrouter.New(openrouter.WithAPIKey(key))
 	default:
-		return nil, fmt.Errorf("unknown AI provider %q", provider)
+		return nil, fmt.Errorf("unknown AI provider %q", cfg.Provider)
 	}
 }
 

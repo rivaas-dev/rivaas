@@ -133,7 +133,7 @@ func Prompt(scope string, files []string, diff string) (string, error) {
 		return "", err
 	}
 
-	return redact(buf.String()), nil
+	return Redact(buf.String()), nil
 }
 
 func marker() (string, error) {
@@ -180,7 +180,7 @@ func DiffText(ctx context.Context, repo *git.Repository, changes []git.Change) (
 		b.WriteString(text)
 	}
 
-	return capDiff(redact(b.String())), nil
+	return capDiff(Redact(b.String())), nil
 }
 
 func capDiff(text string) string {
@@ -225,7 +225,8 @@ var (
 	sk         = regexp.MustCompile(`sk-[A-Za-z0-9]{20,}`)
 )
 
-func redact(text string) string {
+// Redact replaces private keys and common credential tokens.
+func Redact(text string) string {
 	text = privateKey.ReplaceAllString(text, "[redacted private key]")
 	text = akia.ReplaceAllString(text, "[redacted]")
 	text = ghp.ReplaceAllString(text, "[redacted]")

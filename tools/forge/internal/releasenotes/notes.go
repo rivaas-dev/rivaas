@@ -67,10 +67,13 @@ type PromptData struct {
 
 // PromptModule is one released module's input.
 type PromptModule struct {
-	Name    string
-	Commits string
-	Diff    string
-	Pulls   string
+	Name     string
+	Previous string
+	Version  string
+	Requires string
+	Commits  string
+	Diff     string
+	Pulls    string
 }
 
 // Prompt builds the notes request.
@@ -81,7 +84,7 @@ func Prompt(data PromptData) string {
 	fmt.Fprintf(&b, "schema %s\n%s\n", data.Marker, schemaText)
 	fmt.Fprintf(&b, "modules %s\n", data.Marker)
 	for _, mod := range data.Modules {
-		fmt.Fprintf(&b, "module %s\ncommits:\n%s\ndiff:\n%s\npulls:\n%s\n", mod.Name, cut(mod.Commits), cut(mod.Diff), mod.Pulls)
+		fmt.Fprintf(&b, "module %s previous=%s version=%s\nrequires:\n%s\ncommits:\n%s\ndiff:\n%s\npulls:\n%s\n", mod.Name, mod.Previous, mod.Version, mod.Requires, cut(mod.Commits), cut(mod.Diff), mod.Pulls)
 	}
 	fmt.Fprintf(&b, "inventory %s\n%s\nrelease %s\n%s\n", data.Marker, data.Inventory, data.Marker, data.Release)
 

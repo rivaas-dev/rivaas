@@ -16,6 +16,8 @@ package release
 
 import (
 	"context"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 
@@ -23,6 +25,9 @@ import (
 	"github.com/stretchr/testify/require"
 	"nabat.dev/nabat"
 	"nabat.dev/nabat/nabattest"
+
+	"rivaas.dev/tools/forge/internal/ai"
+	"rivaas.dev/tools/forge/internal/git"
 )
 
 func TestCreateExclusive(t *testing.T) {
@@ -82,6 +87,23 @@ func TestReportTagMismatch(t *testing.T) {
 	assert.Contains(t, out, "Forge will not move it.")
 }
 
+func TestReportUncertainPush(t *testing.T) {
+	t.Parallel()
+	sha := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	_, out, _, err := runReport(t, &fakeGit{peel: sha, head: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", remote: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", pushed: sha}, Checkpoint{
+		Plan: Plan{
+			Remote: "upstream", Branch: "main", ProjectTag: "release-2026.12.10",
+			Modules: []PlanModule{{
+				Dir: "errors", Version: "v0.8.0", Tag: "errors/v0.8.0", Step: StepTagged, TagSHA: sha,
+			}},
+		},
+	})
+	require.Error(t, err)
+	assert.Contains(t, out, "The push may have succeeded.")
+	assert.Contains(t, out, "matches local HEAD")
+	assert.Contains(t, out, "GitHub draft status was not checked.")
+}
+
 func TestReportDoesNotInvokeGitWrite(t *testing.T) {
 	t.Parallel()
 	fake := &fakeGit{t: t}
@@ -93,6 +115,9 @@ func TestReportDoesNotInvokeGitWrite(t *testing.T) {
 type fakeGit struct {
 	t      *testing.T
 	peel   string
+	head   string
+	remote string
+	pushed string
 	writes int
 }
 
@@ -100,10 +125,16 @@ func (f *fakeGit) ReleaseState(context.Context) (string, error) {
 	return "/tmp/forge-release.json", nil
 }
 
+func (f *fakeGit) Head(context.Context) (string, error) { return f.head, nil }
+
+func (f *fakeGit) RemoteBranch(context.Context, string, string) (string, error) {
+	return f.remote, nil
+}
+
 func (f *fakeGit) Peel(context.Context, string) (string, error) { return f.peel, nil }
 
 func (f *fakeGit) RemotePeeled(context.Context, string, string) (string, string, error) {
-	return "", "", nil
+	return "", f.pushed, nil
 }
 
 func (f *fakeGit) CommitFiles(context.Context, string, []string, []string) (string, error) {
@@ -133,8 +164,60 @@ func (f *fakeGit) PushAtomic(context.Context, string, []string) error {
 	return nil
 }
 
+func TestDirtyCheckpointReports(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(home, "gitconfig"))
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_CONFIG_SYSTEM", "/dev/null")
+	dir := t.TempDir()
+	gitCmd(t, dir, "init", "-b", "main")
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "dirty.txt"), []byte("local\n"), 0o600))
+	repo, err := git.Open(t.Context(), dir)
+	require.NoError(t, err)
+	state, err := repo.ReleaseState(t.Context())
+	require.NoError(t, err)
+	require.NoError(t, Create(state, Plan{
+		ProjectTag: "release-2026.12.10",
+		Modules:    []PlanModule{{Dir: "app", Version: "v0.1.0", Tag: "app/v0.1.0", Step: StepApproved}},
+	}))
+	prev := lookupDraft
+	lookupDraft = func(context.Context, string) string {
+		return "GitHub draft status was not checked. No token was available."
+	}
+	t.Cleanup(func() { lookupDraft = prev })
+
+	streams, _, _, _ := nabattest.NewIO()
+	var runErr error
+	app := nabat.MustNew("forge",
+		nabat.WithIO(streams),
+		nabat.WithCommand("release", nabat.WithRun(func(c *nabat.Context) error {
+			runErr = Run(c, ai.Config{}, repo)
+
+			return runErr
+		})),
+	)
+	err = nabattest.Run(t, app, []string{"release"})
+	require.Error(t, err)
+	assert.Contains(t, runErr.Error(), "Forge will not continue it.")
+	assert.NotContains(t, runErr.Error(), "nothing was fetched")
+}
+
+func gitCmd(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	cmd := exec.Command("git", args...) //nolint:gosec // G204: arguments are the test git invocation
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, string(out))
+}
+
 func runReport(t *testing.T, repo gitView, cp Checkpoint) (string, string, string, error) {
 	t.Helper()
+	prev := lookupDraft
+	lookupDraft = func(context.Context, string) string {
+		return "GitHub draft status was not checked. No token was available."
+	}
+	t.Cleanup(func() { lookupDraft = prev })
 	streams, _, out, errOut := nabattest.NewIO()
 	var runErr error
 	app := nabat.MustNew("forge",

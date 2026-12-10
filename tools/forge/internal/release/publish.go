@@ -125,6 +125,10 @@ func TagAndPublish(ctx context.Context, repo publisher, path string, cp *Checkpo
 		if err := repo.PushAtomic(ctx, cp.Plan.Remote, refspecs); err != nil {
 			return uncertainPush(cp.Plan.Remote)
 		}
+		head, err := repo.Head(ctx)
+		if err != nil {
+			return stop("%s", err.Error())
+		}
 		branch, err := repo.RemoteBranch(ctx, cp.Plan.Remote, cp.Plan.Branch)
 		if err != nil {
 			return stop("%s", err.Error())
@@ -133,7 +137,7 @@ func TagAndPublish(ctx context.Context, repo publisher, path string, cp *Checkpo
 		if err != nil {
 			return stop("%s", err.Error())
 		}
-		if err = pushConfirmed(branch, peeled, sha); err != nil {
+		if err = pushConfirmed(branch, head, peeled, sha); err != nil {
 			return err
 		}
 		mod.Step = StepPushed
@@ -153,8 +157,11 @@ func TagAndPublish(ctx context.Context, repo publisher, path string, cp *Checkpo
 	return nil
 }
 
-func pushConfirmed(branch, peeled, sha string) error {
-	if branch != sha || peeled != sha {
+// pushConfirmed checks the remote branch against the local branch HEAD and the
+// peeled tag against the commit the tag was meant to name. Those two commits
+// differ when an earlier module in this release created a dependency commit.
+func pushConfirmed(branch, branchWant, peeled, tagWant string) error {
+	if branch != branchWant || peeled != tagWant {
 		return stop("%s", "the remote branch or peeled tag does not match. forge will not push again.")
 	}
 

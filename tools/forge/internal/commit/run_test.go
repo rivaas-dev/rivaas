@@ -54,7 +54,7 @@ func TestCommitOneOfTwoModules(t *testing.T) { //nolint:paralleltest // uses t.S
 			return []string{"errors"}, nil
 		},
 		Edit: func(_ *nabat.Context, _, seed string) (string, error) {
-			assert.Contains(t, seed, "errors: report the field path")
+			assert.Contains(t, seed, "errors: add the field path")
 			return seed, nil
 		},
 		Confirm: func(*nabat.Context, string) (bool, error) {
@@ -64,7 +64,7 @@ func TestCommitOneOfTwoModules(t *testing.T) { //nolint:paralleltest // uses t.S
 	err := commit.Run(ctx(t), ai.Config{}, open(t, repo), fixedMessage(), ui)
 	require.NoError(t, err)
 	body := gitCmd(t, repo, "log", "-1", "--format=%B")
-	assert.Contains(t, body, "errors: report the field path")
+	assert.Contains(t, body, "errors: add the field path")
 	status := gitCmd(t, repo, "status", "--porcelain")
 	assert.Contains(t, status, "M  keep.txt")
 	assert.Contains(t, status, " M app/main.go")
@@ -105,7 +105,7 @@ func TestManualMessageAfterAIFailure(t *testing.T) { //nolint:paralleltest // us
 		Select: func(*nabat.Context, []string) ([]string, error) { return []string{"errors"}, nil },
 		Edit: func(_ *nabat.Context, _, seed string) (string, error) {
 			assert.Equal(t, "errors: ", seed)
-			return "errors: report the field path", nil
+			return "errors: add the field path", nil
 		},
 		Confirm: func(*nabat.Context, string) (bool, error) { return true, nil },
 	}
@@ -114,7 +114,7 @@ func TestManualMessageAfterAIFailure(t *testing.T) { //nolint:paralleltest // us
 	}
 	err := commit.Run(ctx(t), ai.Config{}, open(t, repo), gen, ui)
 	require.NoError(t, err)
-	assert.Contains(t, gitCmd(t, repo, "log", "-1", "--format=%B"), "errors: report the field path")
+	assert.Contains(t, gitCmd(t, repo, "log", "-1", "--format=%B"), "errors: add the field path")
 }
 
 func TestPreparedBranchSkipsChooser(t *testing.T) { //nolint:paralleltest // uses t.Setenv via newRepo
@@ -136,7 +136,7 @@ func TestPreparedBranchSkipsChooser(t *testing.T) { //nolint:paralleltest // use
 	err := commit.Run(ctx(t), ai.Config{}, open(t, repo), fixedMessage(), ui)
 	require.NoError(t, err)
 	assert.False(t, selected)
-	assert.Contains(t, gitCmd(t, repo, "log", "-1", "--format=%B"), "errors: report the field path")
+	assert.Contains(t, gitCmd(t, repo, "log", "-1", "--format=%B"), "errors: add the field path")
 }
 
 func TestGitFailureStopsLaterModules(t *testing.T) { //nolint:paralleltest // uses t.Setenv via newRepo
@@ -170,14 +170,14 @@ func TestGitFailureStopsLaterModules(t *testing.T) { //nolint:paralleltest // us
 			return commit.Message{Subject: "add main"}, nil
 		}
 
-		return commit.Message{Subject: "report the field path"}, nil
+		return commit.Message{Subject: "add the field path"}, nil
 	}
 	err := commit.Run(ctx(t), ai.Config{}, open(t, repo), gen, ui)
 	var exit *commit.ExitError
 	require.ErrorAs(t, err, &exit)
 	assert.Equal(t, 4, exit.Code)
 	log := gitCmd(t, repo, "log", "--format=%s")
-	assert.Contains(t, log, "errors: report the field path")
+	assert.Contains(t, log, "errors: add the field path")
 	assert.NotContains(t, log, "app: add main")
 	assert.Contains(t, gitCmd(t, repo, "status", "--porcelain"), "app/main.go")
 }
@@ -203,21 +203,21 @@ func TestTwoModules(t *testing.T) { //nolint:paralleltest // uses t.Setenv via n
 	gen := func(context.Context, string) (commit.Message, error) {
 		n++
 		if n == 1 {
-			return commit.Message{Subject: "report the field path"}, nil
+			return commit.Message{Subject: "add the field path"}, nil
 		}
 
-		return commit.Message{Subject: "print the validation field path"}, nil
+		return commit.Message{Subject: "add the validation field path"}, nil
 	}
 	err := commit.Run(ctx(t), ai.Config{}, open(t, repo), gen, ui)
 	require.NoError(t, err)
 	log := gitCmd(t, repo, "log", "--format=%s")
-	assert.Contains(t, log, "errors: report the field path")
-	assert.Contains(t, log, "app: print the validation field path")
+	assert.Contains(t, log, "errors: add the field path")
+	assert.Contains(t, log, "app: add the validation field path")
 }
 
 func fixedMessage() commit.Generator {
 	return func(context.Context, string) (commit.Message, error) {
-		return commit.Message{Subject: "report the field path"}, nil
+		return commit.Message{Subject: "add the field path"}, nil
 	}
 }
 

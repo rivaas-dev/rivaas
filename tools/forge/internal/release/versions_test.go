@@ -43,6 +43,44 @@ func TestCandidates(t *testing.T) {
 	assert.Equal(t, "v1.0.0", major)
 }
 
+func TestOfferedSkipsMajorWithoutSuffix(t *testing.T) {
+	t.Parallel()
+	got, err := Offered("v1.2.3", "rivaas.dev/errors")
+	require.NoError(t, err)
+	var kinds []string
+	for _, item := range got {
+		kinds = append(kinds, item.Kind)
+		_, err = ValidateCustom(item.Version, "v1.2.3", "rivaas.dev/errors")
+		require.NoError(t, err)
+	}
+	assert.Equal(t, []string{"patch", "minor"}, kinds)
+	assert.NotContains(t, kinds, "major")
+}
+
+func TestOfferedKeepsFirstMajor(t *testing.T) {
+	t.Parallel()
+	got, err := Offered("v0.9.0", "rivaas.dev/binding")
+	require.NoError(t, err)
+	assert.Equal(t, "v1.0.0", got[2].Version)
+	assert.Equal(t, "major", got[2].Kind)
+}
+
+func TestVersionMenuLabels(t *testing.T) {
+	t.Parallel()
+	assert.Equal(t, "Patch   v0.9.1", versionChoice{Kind: "patch", Version: "v0.9.1"}.String())
+	assert.Equal(t, "Minor   v0.10.0", versionChoice{Kind: "minor", Version: "v0.10.0"}.String())
+	assert.Equal(t, "Major   v1.0.0", versionChoice{Kind: "major", Version: "v1.0.0"}.String())
+	assert.Equal(t, "Custom", versionChoice{Kind: "custom"}.String())
+}
+
+func TestPreviousProjectUsesDates(t *testing.T) {
+	t.Parallel()
+	tags := []string{"release-2026.9.1", "release-2026.12.2", "release-2026.12.10", "release-2026.12.10.1"}
+	assert.Equal(t, "release-2026.12.10.1", previousProject(tags, "release-2026.12.11"))
+	assert.Equal(t, "release-2026.12.10", previousProject(tags, "release-2026.12.10.1"))
+	assert.Equal(t, "release-2026.9.1", previousProject([]string{"release-2026.9.1", "release-2026.12.1"}, "release-2026.12.1"))
+}
+
 func TestLatestStable(t *testing.T) {
 	t.Parallel()
 	got, ok := LatestStable([]string{"errors/v0.7.1", "errors/v0.8.0-rc.1", "errors/v0.2.0"}, "errors")

@@ -3,8 +3,8 @@ Return one JSON object and no other text. Do not wrap it in Markdown.
 The object has two strings, "subject" and "body".
 
 subject is one line of at most 50 characters.
-Start with a lowercase imperative verb, such as add, fix, update, remove, simplify, extract, refactor, rename, move, clean, or improve.
-Those words are ordinary verbs. They are allowed.
+The first word must be one of these verbs: add, fix, update, remove, simplify, extract, refactor, rename, move, clean, improve.
+No other first word is valid. replace, drop, switch, and make are invalid.
 Do not put a type or a scope in front of the subject.
 feat:, fix:, chore:, refactor:, and docs: are invalid because of the colon.
 feat(router): and router: are invalid.
@@ -13,17 +13,17 @@ Do not use an emoji, an em dash, an en dash, Markdown, or quotation marks.
 Write natural, human-sounding English at approximately B1/B2 level. Avoid unnecessary jargon, overly formal language, generic AI-generated wording, and redundant phrases.
 Describe the change. Do not invent work that is not in the diff.
 
-body explains a meaningful detail or the reason for the change. Use an empty string when the subject is enough.
+The file list is the whole change. The diff may be cut off. Describe that whole list, not only the first hunk.
+body is an empty string when one line is enough.
+When the file list has more than 5 paths, body is required.
+A body is two or three lines. Each line starts with "- " and a lowercase verb.
+Do not write a paragraph. Do not start a line with a capital letter.
 Do not repeat the subject in different words.
-Decide from the meaning of the change, not from how many files or lines changed.
-One file can need a body. Many files can need none.
-When a body helps, use a short paragraph or two or three lines that start with "- " and a lowercase verb.
-Do not require a body. Do not require bullets.
 
 Good:
 {"subject":"fix nil context in Store.Close","body":""}
 {"subject":"improve route parameter validation","body":""}
-{"subject":"simplify error handling in store layer","body":"- replace custom errors with sentinel errors\n- remove unused formatting helpers\n- update tests for new error assertions"}
+{"subject":"simplify error handling in store layer","body":"- use sentinel errors\n- remove unused formatting helpers\n- update tests for new error assertions"}
 
 Bad:
 {"subject":"fix: handle nil context","body":""}

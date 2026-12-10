@@ -51,6 +51,7 @@ func TestValidateSubject(t *testing.T) {
 		{name: "emoji", subject: "add an emoji \U0001F600", want: "emoji"},
 		{name: "em dash", subject: "add an em dash \u2014 here", want: "dash"},
 		{name: "capital letter", subject: "Added support for timeouts", want: "lowercase letter"},
+		{name: "verb outside the list", subject: "replace the release script", want: "must start with add"},
 	}
 	for _, tt := range invalid {
 		t.Run(tt.name, func(t *testing.T) {
@@ -71,12 +72,13 @@ func TestValidateEdited(t *testing.T) {
 	for _, tt := range valid {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			assert.NoError(t, commit.ValidateEdited(tt.scope, tt.text))
+			assert.NoError(t, commit.ValidateEdited(tt.scope, tt.text, 1))
 		})
 	}
 
 	invalid := []struct {
 		name, scope, text, want string
+		files                   int
 	}{
 		{name: "prefix twice", scope: "errors", text: "errors: errors: fix nil context", want: "appear once"},
 		{name: "missing prefix", scope: "errors", text: "fix nil context", want: "appear once"},
@@ -86,11 +88,28 @@ func TestValidateEdited(t *testing.T) {
 			text:  "router: fix: handle nil context",
 			want:  "type or scope prefix",
 		},
+		{
+			name:  "paragraph body",
+			scope: "contrib",
+			text:  "contrib: remove the release script\n\nForge now prepares the release.",
+			want:  "body must be",
+		},
+		{
+			name:  "many files without a body",
+			scope: "contrib",
+			text:  "contrib: add forge release",
+			want:  "more than 5 files",
+			files: 6,
+		},
 	}
 	for _, tt := range invalid {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			assert.ErrorContains(t, commit.ValidateEdited(tt.scope, tt.text), tt.want)
+			files := tt.files
+			if files == 0 {
+				files = 1
+			}
+			assert.ErrorContains(t, commit.ValidateEdited(tt.scope, tt.text, files), tt.want)
 		})
 	}
 }
