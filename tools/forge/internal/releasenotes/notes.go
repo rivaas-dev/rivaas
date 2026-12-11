@@ -143,13 +143,15 @@ func ParseModule(raw, name string, pullNumbers map[int]bool) (ModelModule, error
 	if mod.Name != name {
 		return ModelModule{}, fmt.Errorf("the release notes for %s used the name %s", name, mod.Name)
 	}
-	if err := checkChanges(mod.Changes); err != nil {
+	changes, err := fillChanges(mod.Changes)
+	if err != nil {
 		return ModelModule{}, err
 	}
+	mod.Changes = changes
 	if mod.Migration == nil {
-		return ModelModule{}, fmt.Errorf("the release notes are missing migration")
+		mod.Migration = []string{}
 	}
-	if err := checkSentences(mod.Migration); err != nil {
+	if err = checkSentences(mod.Migration); err != nil {
 		return ModelModule{}, err
 	}
 	if err := checkPullNumbers(mod, pullNumbers); err != nil {
@@ -216,24 +218,27 @@ func rejectProse(raw string) error {
 	return nil
 }
 
-func checkChanges(changes map[string][]string) error {
+// fillChanges supplies an empty list for a category the model left out.
+// An omitted category means that category does not apply.
+func fillChanges(changes map[string][]string) (map[string][]string, error) {
 	if changes == nil {
-		return fmt.Errorf("the release notes are missing changes")
+		changes = map[string][]string{}
 	}
 	for _, key := range noteCategories {
 		items, ok := changes[key]
-		if !ok {
-			return fmt.Errorf("the release notes are missing %s", key)
+		if !ok || items == nil {
+			changes[key] = []string{}
+			continue
 		}
 		if err := checkSentences(items); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	if len(changes) != len(noteCategories) {
-		return fmt.Errorf("the release notes include an unknown category")
+		return nil, fmt.Errorf("the release notes include an unknown category")
 	}
 
-	return nil
+	return changes, nil
 }
 
 func checkSentences(items []string) error {

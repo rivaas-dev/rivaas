@@ -85,8 +85,10 @@ func TestParseModuleAndHighlights(t *testing.T) {
 	require.Error(t, err)
 
 	missing := strings.Replace(raw, `"fixed": [],`, "", 1)
-	_, err = ParseModule(missing, "app", nil)
-	require.Error(t, err)
+	filled, err := ParseModule(missing, "app", nil)
+	require.NoError(t, err)
+	assert.Empty(t, filled.Changes["fixed"])
+	assert.Empty(t, filled.Changes["documentation"])
 
 	withPR := strings.Replace(raw, "Add a sentinel for a missing field", "See #12", 1)
 	_, err = ParseModule(withPR, "app", map[int]bool{})
