@@ -5,7 +5,7 @@ pkgs.buildGoModule {
   pname = "forge";
   version = "0.0.0";
   src = ../tools/forge;
-  vendorHash = "sha256-535Tqa4cKkKOwDVIe7en60gACMSB+y3QPWFv76zzDEE=";
+  vendorHash = "sha256-jPz/eEw/fAmBIs4em+5pHonUCiTsYBLPu4/TWuGDnis=";
   # The wrapper puts go on PATH for tidy and module download.
   allowGoReference = true;
   nativeBuildInputs = [ pkgs.makeWrapper ];
