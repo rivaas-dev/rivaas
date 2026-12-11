@@ -42,8 +42,7 @@ func (v versionChoice) String() string {
 	}
 }
 
-func chooseVersion(c *nabat.Context, dir, modulePath, latest string, subjects, reasons []string) (string, error) {
-	showVersion(c, dir, latest, subjects, reasons)
+func chooseVersion(c *nabat.Context, dir, modulePath, latest string, messages, reasons []string) (string, error) {
 	offered, err := Offered(latest, modulePath)
 	if err != nil {
 		return "", stop("%s", err.Error())
@@ -58,7 +57,15 @@ func chooseVersion(c *nabat.Context, dir, modulePath, latest string, subjects, r
 		}
 	}
 	choices = append(choices, versionChoice{Kind: "custom"})
-	choice, err := c.Select("Select next version:", choices, fallback)
+	// The note is part of the form, so the module text leaves with the menu.
+	// The leading newline is in that note too, so the gap above a later module
+	// leaves with the menu and does not stay between confirmation lines.
+	choice := fallback
+	title, body := versionNote(dir, latest, messages, reasons)
+	err = c.Form(
+		nabat.WithFormNote("\n"+title, body),
+		nabat.WithSelectField(&choice, "Select next version:", "", choices, fallback),
+	)
 	if err != nil {
 		return "", stop("%s", err.Error())
 	}
@@ -82,38 +89,73 @@ func chooseVersion(c *nabat.Context, dir, modulePath, latest string, subjects, r
 		prev = "initial"
 	}
 	c.Success(fmt.Sprintf("%-8s %s -> %s  (%s)", dir, prev, version, kind))
-	c.Println("")
 
 	return version, nil
 }
 
-func showVersion(c *nabat.Context, dir, latest string, subjects, reasons []string) {
+func versionNote(dir, latest string, messages, reasons []string) (string, string) {
 	label := "initial release"
 	if latest != "" {
 		label = latest
 	}
-	c.Println(dir + " (" + label + ")")
-	c.Println("")
-	cleaned := CleanSubjects(dir, subjects)
+	cleaned := CleanSubjects(dir, messages)
+	var lines []string
 	switch {
 	case latest == "" && len(cleaned) == 0:
-		c.Println("This is the initial release. This module has no commits yet.")
+		lines = append(lines, "This is the initial release. This module has no commits yet.")
 	case latest == "":
-		c.Println(fmt.Sprintf("This is the initial release. %d commits:", len(cleaned)))
-		c.List(cleaned)
+		lines = append(lines, fmt.Sprintf("This is the initial release. %d commits:", len(cleaned)))
+		lines = append(lines, noteItems(cleaned)...)
 	case len(cleaned) == 0:
-		c.Println("No unreleased commits.")
+		lines = append(lines, "No unreleased commits.")
 	default:
-		c.Println(fmt.Sprintf("%d unreleased commits:", len(cleaned)))
-		c.List(cleaned)
+		lines = append(lines, fmt.Sprintf("%d unreleased commits:", len(cleaned)))
+		lines = append(lines, noteItems(cleaned)...)
 	}
 	if len(reasons) > 0 {
-		c.Println("This module needs a release because these internal dependencies change:")
-		c.List(reasons)
+		lines = append(lines, "This module needs a release because these internal dependencies change:")
+		lines = append(lines, noteItems(reasons)...)
 	}
+
+	return dir + " (" + label + ")", escapeNote(strings.Join(lines, "\n"))
 }
 
-func releaseReasons(path string, file ModuleFile, selected map[string]string, byPath map[string]ModuleFile, ownChange bool) []string {
+func noteItems(items []string) []string {
+	var lines []string
+	for _, item := range items {
+		parts := strings.Split(item, "\n")
+		// Git leaves a blank line between the subject and the body.
+		if len(parts) > 1 && parts[1] == "" {
+			parts = append(parts[:1], parts[2:]...)
+		}
+		for i, part := range parts {
+			if i == 0 {
+				lines = append(lines, "• "+part)
+				continue
+			}
+			lines = append(lines, "  "+part)
+		}
+	}
+
+	return lines
+}
+
+// escapeNote keeps commit text literal. A Huh note treats backslash, underscore,
+// asterisk, and backtick as markup.
+func escapeNote(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		switch r {
+		case '\\', '_', '*', '`':
+			b.WriteByte('\\')
+		}
+		b.WriteRune(r)
+	}
+
+	return b.String()
+}
+
+func releaseReasons(file ModuleFile, selected map[string]string, byPath map[string]ModuleFile, ownChange bool) []string {
 	var lines []string
 	for _, dep := range file.Direct {
 		version, ok := selected[dep]

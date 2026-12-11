@@ -377,6 +377,40 @@ func (r *Repository) Subjects(ctx context.Context, spec, dir string, limit int) 
 	return r.logFormat(ctx, "%s", spec, dir, limit)
 }
 
+// Messages returns full commit messages, oldest first, one string per commit.
+// A message is the subject plus any body. spec and limit match Subjects.
+func (r *Repository) Messages(ctx context.Context, spec, dir string, limit int) ([]string, error) {
+	args := []string{"log", "-z", "--format=%B", "--reverse"}
+	if limit > 0 {
+		args = append(args, "-n", strconv.Itoa(limit))
+	}
+	if spec == "" {
+		args = append(args, "HEAD")
+	} else {
+		args = append(args, spec)
+	}
+	args = append(args, "--", dir)
+	out, err := r.run(ctx, nil, args...)
+	if err != nil {
+		return nil, err
+	}
+	text := strings.TrimRight(string(out), "\x00")
+	if text == "" {
+		return nil, nil
+	}
+	parts := strings.Split(text, "\x00")
+	messages := make([]string, 0, len(parts))
+	for _, part := range parts {
+		part = strings.TrimRight(part, "\n")
+		if part == "" {
+			continue
+		}
+		messages = append(messages, part)
+	}
+
+	return messages, nil
+}
+
 // CommitIDs returns commit SHAs, oldest first, for the same range as Subjects.
 // limit 0 means no limit.
 func (r *Repository) CommitIDs(ctx context.Context, spec, dir string, limit int) ([]string, error) {

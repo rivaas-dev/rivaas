@@ -245,6 +245,27 @@ func TestHookAndSigning(t *testing.T) { //nolint:paralleltest // uses t.Setenv v
 	gitCmd(t, repo, "verify-commit", "HEAD")
 }
 
+func TestMessages_IncludesBody(t *testing.T) { //nolint:paralleltest // uses t.Setenv via newRepo
+	repo := newRepo(t)
+	write(t, repo, "errors/errors.go", "package errors\n")
+	gitCmd(t, repo, "add", "errors/errors.go")
+	gitCmd(t, repo, "commit", "-m", "errors: add a function")
+	write(t, repo, "errors/errors.go", "package errors\n\nfunc A() {}\n")
+	gitCmd(t, repo, "add", "errors/errors.go")
+	gitCmd(t, repo, "commit", "-m", "errors: explain the change", "-m", "- keep the old name")
+	write(t, repo, "app/main.go", "package main\n")
+	gitCmd(t, repo, "add", "app/main.go")
+	gitCmd(t, repo, "commit", "-m", "app: leave this out")
+
+	r := open(t, repo)
+	got, err := r.Messages(t.Context(), "", "errors", 0)
+	require.NoError(t, err)
+	assert.Equal(t, []string{
+		"errors: add a function",
+		"errors: explain the change\n\n- keep the old name",
+	}, got)
+}
+
 func TestDeleted_IncludesStagedRemoval(t *testing.T) { //nolint:paralleltest // uses t.Setenv via newRepo
 	repo := newRepo(t)
 	write(t, repo, "errors/go.mod", "module example.com/errors\n\ngo 1.27.0\n")

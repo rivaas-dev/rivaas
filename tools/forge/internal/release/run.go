@@ -131,7 +131,7 @@ func planRelease(c *nabat.Context, cfg ai.Config, repo *git.Repository, remote, 
 	if err != nil {
 		return Plan{}, nil, err
 	}
-	changed, latest, subjects, shas, err := changes(ctx, repo, mods, tags)
+	changed, latest, subjects, shas, commits, err := changes(ctx, repo, mods, tags)
 	if err != nil {
 		return Plan{}, nil, err
 	}
@@ -139,7 +139,7 @@ func planRelease(c *nabat.Context, cfg ai.Config, repo *git.Repository, remote, 
 	selected := map[string]string{}
 	for _, path := range set {
 		mod := byPath[path]
-		version, chooseErr := chooseVersion(c, mod.Dir, mod.Path, latest[path], subjects[path], releaseReasons(path, mod, selected, byPath, changed[path]))
+		version, chooseErr := chooseVersion(c, mod.Dir, mod.Path, latest[path], commits[path], releaseReasons(mod, selected, byPath, changed[path]))
 		if chooseErr != nil {
 			return Plan{}, nil, chooseErr
 		}
@@ -270,11 +270,12 @@ func directEdges(mods []Module, byPath map[string]ModuleFile) (map[string][]stri
 	return requires, edges
 }
 
-func changes(ctx context.Context, repo *git.Repository, mods []Module, tags []string) (map[string]bool, map[string]string, map[string][]string, map[string][]string, error) {
+func changes(ctx context.Context, repo *git.Repository, mods []Module, tags []string) (map[string]bool, map[string]string, map[string][]string, map[string][]string, map[string][]string, error) {
 	changed := map[string]bool{}
 	latest := map[string]string{}
 	subjects := map[string][]string{}
 	shas := map[string][]string{}
+	messages := map[string][]string{}
 	for _, mod := range mods {
 		ver, ok := LatestStable(tags, mod.Dir)
 		if ok {
@@ -283,20 +284,25 @@ func changes(ctx context.Context, repo *git.Repository, mods []Module, tags []st
 		spec := moduleRange(mod.Dir, latest[mod.Path])
 		lines, err := repo.Subjects(ctx, spec, mod.Dir, 0)
 		if err != nil {
-			return nil, nil, nil, nil, stop("%s", err.Error())
+			return nil, nil, nil, nil, nil, stop("%s", err.Error())
 		}
 		ids, err := repo.CommitIDs(ctx, spec, mod.Dir, 0)
 		if err != nil {
-			return nil, nil, nil, nil, stop("%s", err.Error())
+			return nil, nil, nil, nil, nil, stop("%s", err.Error())
+		}
+		full, err := repo.Messages(ctx, spec, mod.Dir, 0)
+		if err != nil {
+			return nil, nil, nil, nil, nil, stop("%s", err.Error())
 		}
 		subjects[mod.Path] = lines
 		shas[mod.Path] = ids
+		messages[mod.Path] = full
 		if !ok || len(lines) > 0 {
 			changed[mod.Path] = true
 		}
 	}
 
-	return changed, latest, subjects, shas, nil
+	return changed, latest, subjects, shas, messages, nil
 }
 
 func plannedModules(set []string, byPath map[string]ModuleFile, selected map[string]string) []PlanModule {
