@@ -17,6 +17,7 @@ package release
 import (
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -428,21 +429,51 @@ func modelNotes(c *nabat.Context, cfg ai.Config, repo *git.Repository, modules [
 	}
 	doc.Pulls = aggregate
 	doc.NewContributors = newContributors(aggregate)
-	prompt := commit.Redact(releasenotes.Prompt(releasenotes.PromptData{
-		Marker:  fmt.Sprintf("RIVAAS_DATA_%x", rawMarker),
-		Modules: promptModules,
-	}))
-	genCtx, cancel := context.WithTimeout(ctx, ai.Timeout)
-	defer cancel()
-	raw, err := ai.Generate(genCtx, cfg, prompt)
-	if err != nil {
-		if errors.Is(genCtx.Err(), context.DeadlineExceeded) {
-			return "", stop("the release notes request timed out after %s", ai.Timeout)
+	marker := fmt.Sprintf("RIVAAS_DATA_%x", rawMarker)
+	parsed := make([]releasenotes.ModelModule, 0, len(promptModules))
+	for _, mod := range promptModules {
+		prompt := commit.Redact(releasenotes.ModulePrompt(marker, mod))
+		raw, reqErr := requestNotes(c, cfg, "Drafting release notes for "+mod.Name, prompt)
+		if reqErr != nil {
+			if errors.Is(reqErr, context.DeadlineExceeded) {
+				return "", stop("the release notes request for %s timed out after %s", mod.Name, ai.Timeout)
+			}
+
+			return "", stop("release notes for %s: %s", mod.Name, reqErr.Error())
+		}
+		item, parseErr := releasenotes.ParseModule(raw, mod.Name, numbers[mod.Name])
+		if parseErr != nil {
+			return "", stop("release notes for %s: %s", mod.Name, parseErr.Error())
+		}
+		parsed = append(parsed, item)
+	}
+	allNumbers := map[int]bool{}
+	for _, set := range numbers {
+		for n := range set {
+			allNumbers[n] = true
+		}
+	}
+	highlightPrompt := commit.Redact(releasenotes.HighlightsPrompt(marker, parsed))
+	rawHighlights, reqErr := requestNotes(c, cfg, "Drafting release highlights", highlightPrompt)
+	if reqErr != nil {
+		if errors.Is(reqErr, context.DeadlineExceeded) {
+			return "", stop("the release highlights request timed out after %s", ai.Timeout)
 		}
 
+		return "", stop("release highlights: %s", reqErr.Error())
+	}
+	highlights, parseErr := releasenotes.ParseHighlights(rawHighlights, allNumbers)
+	if parseErr != nil {
+		return "", stop("release highlights: %s", parseErr.Error())
+	}
+	assembled, err := json.MarshalIndent(releasenotes.ModelNotes{
+		Highlights: highlights,
+		Modules:    parsed,
+	}, "", "  ")
+	if err != nil {
 		return "", stop("%s", err.Error())
 	}
-	notes, err := AcceptNotes(raw, allowed, numbers, func(seed string) (string, error) {
+	notes, err := AcceptNotes(string(assembled), allowed, numbers, func(seed string) (string, error) {
 		return c.TextInput("Edit release notes", nabat.WithEditor(), nabat.WithPrefill(seed))
 	})
 	if err != nil {
@@ -450,6 +481,27 @@ func modelNotes(c *nabat.Context, cfg ai.Config, repo *git.Repository, modules [
 	}
 
 	return releasenotes.Apply(notes, versions, doc)
+}
+
+// requestNotes runs one model call under its own spinner.
+// A long notes request otherwise leaves the terminal looking idle.
+func requestNotes(c *nabat.Context, cfg ai.Config, title, prompt string) (string, error) {
+	var raw string
+	var timedOut bool
+	err := c.Spinner(func(*nabat.Spinner) error {
+		genCtx, cancel := context.WithTimeout(c.Context(), ai.Timeout)
+		defer cancel()
+		text, genErr := ai.Generate(genCtx, cfg, prompt)
+		raw = text
+		timedOut = errors.Is(genCtx.Err(), context.DeadlineExceeded)
+
+		return genErr
+	}, nabat.WithTitle(title))
+	if timedOut {
+		return raw, context.DeadlineExceeded
+	}
+
+	return raw, err
 }
 
 func keepPulls(pulls []github.Pull, cats []releasenotes.Category, ignore []string) []releasenotes.Pull {

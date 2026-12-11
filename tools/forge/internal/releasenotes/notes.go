@@ -17,7 +17,9 @@ package releasenotes
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"regexp"
 	"slices"
 	"strings"
@@ -31,7 +33,19 @@ import (
 var schemaText string
 
 //go:embed prompt.txt
-var promptText string
+var modulePromptText string
+
+//go:embed highlights_prompt.txt
+var highlightsPromptText string
+
+var noteCategories = []string{
+	"breaking",
+	"features",
+	"enhancements",
+	"fixed",
+	"documentation",
+	"dependencies",
+}
 
 //go:embed template.md
 var templateText string
@@ -57,14 +71,6 @@ type ModelModule struct {
 	Migration []string            `json:"migration"`
 }
 
-// PromptData is the untrusted text sent after the instruction.
-type PromptData struct {
-	Marker    string
-	Modules   []PromptModule
-	Inventory string
-	Release   string
-}
-
 // PromptModule is one released module's input.
 type PromptModule struct {
 	Name     string
@@ -76,19 +82,186 @@ type PromptModule struct {
 	Pulls    string
 }
 
-// Prompt builds the notes request.
-func Prompt(data PromptData) string {
+// ModulePrompt builds the request for one module.
+// marker separates the instruction from the untrusted module text.
+func ModulePrompt(marker string, mod PromptModule) string {
 	var b strings.Builder
-	b.WriteString(strings.TrimSpace(promptText))
+	b.WriteString(strings.TrimSpace(modulePromptText))
 	b.WriteString("\n\n")
-	fmt.Fprintf(&b, "schema %s\n%s\n", data.Marker, schemaText)
-	fmt.Fprintf(&b, "modules %s\n", data.Marker)
-	for _, mod := range data.Modules {
-		fmt.Fprintf(&b, "module %s previous=%s version=%s\nrequires:\n%s\ncommits:\n%s\ndiff:\n%s\npulls:\n%s\n", mod.Name, mod.Previous, mod.Version, mod.Requires, cut(mod.Commits), cut(mod.Diff), mod.Pulls)
-	}
-	fmt.Fprintf(&b, "inventory %s\n%s\nrelease %s\n%s\n", data.Marker, data.Inventory, data.Marker, data.Release)
+	fmt.Fprintf(&b, "module %s\n%s previous=%s version=%s\nrequires:\n%s\ncommits:\n%s\ndiff:\n%s\npulls:\n%s\n",
+		marker, mod.Name, mod.Previous, mod.Version, mod.Requires, cut(mod.Commits), cut(mod.Diff), mod.Pulls)
 
 	return b.String()
+}
+
+// HighlightsPrompt builds the request for the release highlights.
+// The module notes are the parsed module objects, not the diffs.
+func HighlightsPrompt(marker string, modules []ModelModule) string {
+	var b strings.Builder
+	b.WriteString(strings.TrimSpace(highlightsPromptText))
+	b.WriteString("\n\n")
+	fmt.Fprintf(&b, "modules %s\n", marker)
+	for _, mod := range modules {
+		b.WriteString(moduleBrief(mod))
+	}
+
+	return b.String()
+}
+
+func moduleBrief(mod ModelModule) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "module %s\n", mod.Name)
+	for _, key := range noteCategories {
+		for _, line := range mod.Changes[key] {
+			fmt.Fprintf(&b, "%s: %s\n", key, line)
+		}
+	}
+	for _, line := range mod.Migration {
+		fmt.Fprintf(&b, "migration: %s\n", line)
+	}
+
+	return b.String()
+}
+
+// ParseModule reads one module object.
+// name is the module this request was for. pullNumbers are the pull request
+// numbers included in that module's block. A nil map allows no numbers.
+func ParseModule(raw, name string, pullNumbers map[int]bool) (ModelModule, error) {
+	raw = strings.TrimSpace(raw)
+	if err := rejectProse(raw); err != nil {
+		return ModelModule{}, err
+	}
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.DisallowUnknownFields()
+	var mod ModelModule
+	if err := dec.Decode(&mod); err != nil {
+		return ModelModule{}, fmt.Errorf("the model did not return JSON: %w", err)
+	}
+	if err := oneJSONValue(dec); err != nil {
+		return ModelModule{}, err
+	}
+	if mod.Name != name {
+		return ModelModule{}, fmt.Errorf("the release notes for %s used the name %s", name, mod.Name)
+	}
+	if err := checkChanges(mod.Changes); err != nil {
+		return ModelModule{}, err
+	}
+	if mod.Migration == nil {
+		return ModelModule{}, fmt.Errorf("the release notes are missing migration")
+	}
+	if err := checkSentences(mod.Migration); err != nil {
+		return ModelModule{}, err
+	}
+	if err := checkPullNumbers(mod, pullNumbers); err != nil {
+		return ModelModule{}, err
+	}
+
+	return mod, nil
+}
+
+// ParseHighlights reads the highlights object.
+// pullNumbers are the pull request numbers present in the module notes.
+func ParseHighlights(raw string, pullNumbers map[int]bool) ([]string, error) {
+	raw = strings.TrimSpace(raw)
+	if err := rejectProse(raw); err != nil {
+		return nil, err
+	}
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.DisallowUnknownFields()
+	var doc struct {
+		Highlights []string `json:"highlights"`
+	}
+	if err := dec.Decode(&doc); err != nil {
+		return nil, fmt.Errorf("the model did not return JSON: %w", err)
+	}
+	if err := oneJSONValue(dec); err != nil {
+		return nil, err
+	}
+	if doc.Highlights == nil {
+		return nil, fmt.Errorf("the release notes are missing highlights")
+	}
+	if err := checkSentences(doc.Highlights); err != nil {
+		return nil, err
+	}
+	for _, match := range prRef.FindAllStringSubmatch(raw, -1) {
+		var n int
+		if _, err := fmt.Sscanf(match[1], "%d", &n); err != nil {
+			return nil, err
+		}
+		if !pullNumbers[n] {
+			return nil, fmt.Errorf("the release notes mention #%d, which is not in the module notes", n)
+		}
+	}
+
+	return doc.Highlights, nil
+}
+
+func oneJSONValue(dec *json.Decoder) error {
+	var extra struct{}
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		return fmt.Errorf("the model returned extra JSON")
+	}
+
+	return nil
+}
+
+func rejectProse(raw string) error {
+	if loginAt.MatchString(raw) {
+		return fmt.Errorf("the release notes name a contributor")
+	}
+	if emDash.MatchString(raw) {
+		return fmt.Errorf("the release notes contain an em dash or an en dash")
+	}
+
+	return nil
+}
+
+func checkChanges(changes map[string][]string) error {
+	if changes == nil {
+		return fmt.Errorf("the release notes are missing changes")
+	}
+	for _, key := range noteCategories {
+		items, ok := changes[key]
+		if !ok {
+			return fmt.Errorf("the release notes are missing %s", key)
+		}
+		if err := checkSentences(items); err != nil {
+			return err
+		}
+	}
+	if len(changes) != len(noteCategories) {
+		return fmt.Errorf("the release notes include an unknown category")
+	}
+
+	return nil
+}
+
+func checkSentences(items []string) error {
+	for _, item := range items {
+		if strings.TrimSpace(item) == "" {
+			return fmt.Errorf("the release notes contain an empty sentence")
+		}
+	}
+
+	return nil
+}
+
+func checkPullNumbers(mod ModelModule, pullNumbers map[int]bool) error {
+	blob, err := json.Marshal(mod)
+	if err != nil {
+		return err
+	}
+	for _, match := range prRef.FindAllStringSubmatch(string(blob), -1) {
+		var n int
+		if _, err = fmt.Sscanf(match[1], "%d", &n); err != nil {
+			return err
+		}
+		if !pullNumbers[n] {
+			return fmt.Errorf("the release notes mention #%d, which is not in the %s pull request block", n, mod.Name)
+		}
+	}
+
+	return nil
 }
 
 func cut(text string) string {

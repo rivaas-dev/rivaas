@@ -1,0 +1,108 @@
+// Copyright 2026 The Rivaas Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package releasenotes
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestModulePromptIsOneModule(t *testing.T) {
+	t.Parallel()
+
+	text := ModulePrompt("RIVAAS_DATA_test", PromptModule{
+		Name:     "app",
+		Previous: "v0.21.0",
+		Version:  "v0.22.0",
+		Requires: "errors v0.8.0",
+		Commits:  "add a sentinel",
+		Diff:     strings.Repeat("x", diffLimit+10),
+		Pulls:    "#12 add a sentinel\n",
+	})
+	assert.Contains(t, text, "previous=v0.21.0")
+	assert.Contains(t, text, "version=v0.22.0")
+	assert.Contains(t, text, "errors v0.8.0")
+	assert.Contains(t, text, "[diff truncated]")
+	assert.NotContains(t, text, strings.Repeat("x", diffLimit+1))
+	assert.Contains(t, text, "one module")
+}
+
+func TestHighlightsPromptUsesModuleNotes(t *testing.T) {
+	t.Parallel()
+
+	text := HighlightsPrompt("RIVAAS_DATA_test", []ModelModule{{
+		Name: "app",
+		Changes: map[string][]string{
+			"breaking":      {},
+			"features":      {"Add a sentinel for a missing field"},
+			"enhancements":  {},
+			"fixed":         {},
+			"documentation": {},
+			"dependencies":  {},
+		},
+		Migration: []string{},
+	}})
+	assert.Contains(t, text, "features: Add a sentinel for a missing field")
+	assert.NotContains(t, text, "diff:")
+	assert.Contains(t, text, "highlights")
+}
+
+func TestParseModuleAndHighlights(t *testing.T) {
+	t.Parallel()
+
+	raw := `{
+		"name": "app",
+		"changes": {
+			"breaking": [],
+			"features": ["Add a sentinel for a missing field"],
+			"enhancements": [],
+			"fixed": [],
+			"documentation": [],
+			"dependencies": []
+		},
+		"migration": []
+	}`
+	mod, err := ParseModule(raw, "app", map[int]bool{12: true})
+	require.NoError(t, err)
+	assert.Equal(t, "app", mod.Name)
+
+	_, err = ParseModule(raw, "errors", map[int]bool{})
+	require.Error(t, err)
+
+	missing := strings.Replace(raw, `"fixed": [],`, "", 1)
+	_, err = ParseModule(missing, "app", nil)
+	require.Error(t, err)
+
+	withPR := strings.Replace(raw, "Add a sentinel for a missing field", "See #12", 1)
+	_, err = ParseModule(withPR, "app", map[int]bool{})
+	require.Error(t, err)
+	_, err = ParseModule(withPR, "app", map[int]bool{12: true})
+	require.NoError(t, err)
+
+	_, err = ParseModule(strings.Replace(raw, "Add a sentinel", "Add a sentinel @ada", 1), "app", nil)
+	require.Error(t, err)
+
+	highlights, err := ParseHighlights(`{"highlights":["A new sentinel reports a missing field"]}`, nil)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"A new sentinel reports a missing field"}, highlights)
+
+	_, err = ParseHighlights(`{"highlights":["See #12"]}`, nil)
+	require.Error(t, err)
+	_, err = ParseHighlights(`{"highlights":["See #12"]}`, map[int]bool{12: true})
+	require.NoError(t, err)
+}

@@ -220,17 +220,14 @@ func TestUniquePulls(t *testing.T) {
 
 func TestNotesPromptCarriesVersionAndRequires(t *testing.T) {
 	t.Parallel()
-	text := releasenotes.Prompt(releasenotes.PromptData{
-		Marker: "RIVAAS_DATA_test",
-		Modules: []releasenotes.PromptModule{{
-			Name:     "app",
-			Previous: "v0.21.0",
-			Version:  "v0.22.0",
-			Requires: "errors v0.8.0",
-			Commits:  "",
-			Diff:     "AKIAIOSFODNN7EXAMPLE",
-			Pulls:    "#12 add a sentinel\n",
-		}},
+	text := releasenotes.ModulePrompt("RIVAAS_DATA_test", releasenotes.PromptModule{
+		Name:     "app",
+		Previous: "v0.21.0",
+		Version:  "v0.22.0",
+		Requires: "errors v0.8.0",
+		Commits:  "",
+		Diff:     "AKIAIOSFODNN7EXAMPLE",
+		Pulls:    "#12 add a sentinel\n",
 	})
 	text = commit.Redact(text)
 	assert.Contains(t, text, "previous=v0.21.0")
