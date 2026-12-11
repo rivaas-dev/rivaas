@@ -82,6 +82,7 @@ func chooseVersion(c *nabat.Context, dir, modulePath, latest string, subjects, r
 		prev = "initial"
 	}
 	c.Success(fmt.Sprintf("%-8s %s -> %s  (%s)", dir, prev, version, kind))
+	c.Println("")
 
 	return version, nil
 }
