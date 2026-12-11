@@ -232,11 +232,16 @@ func Accept(c *nabat.Context, ui UI, scope, prompt string, gen Generator, files 
 	ui = fillUI(ui)
 	seed := scope + ": "
 	var msg Message
-	genErr := c.Spinner(func(*nabat.Spinner) error {
+	genErr := c.Spinner(func(sp *nabat.Spinner) error {
 		var draftErr error
 		msg, draftErr = gen(c.Context(), prompt)
+		if draftErr != nil {
+			return draftErr
+		}
+		// The finished line stays on screen, so it should not still say "Drafting".
+		sp.SetText("Drafted commit message")
 
-		return draftErr
+		return nil
 	}, nabat.WithTitle("Drafting commit message"))
 	if genErr != nil {
 		c.Error("Could not write a commit message.")

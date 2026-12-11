@@ -133,10 +133,17 @@ func ParseModule(raw, name string, pullNumbers map[int]bool) (ModelModule, error
 	}
 	dec := json.NewDecoder(strings.NewReader(raw))
 	dec.DisallowUnknownFields()
-	var mod ModelModule
-	if err := dec.Decode(&mod); err != nil {
+	// The model often copies version and previous from the prompt. The release
+	// already chose those values, so they are accepted and dropped.
+	var wire struct {
+		ModelModule
+		Version  string `json:"version"`
+		Previous string `json:"previous"`
+	}
+	if err := dec.Decode(&wire); err != nil {
 		return ModelModule{}, fmt.Errorf("the model did not return JSON: %w", err)
 	}
+	mod := wire.ModelModule
 	if err := oneJSONValue(dec); err != nil {
 		return ModelModule{}, err
 	}

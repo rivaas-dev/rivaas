@@ -397,35 +397,46 @@ func modelNotes(c *nabat.Context, cfg ai.Config, repo *git.Repository, modules [
 	allowed := make([]string, 0, len(modules))
 	numbers := map[string]map[int]bool{}
 	versions := map[string]string{}
-	for _, mod := range modules {
-		allowed = append(allowed, mod.Dir)
-		versions[mod.Dir] = mod.Version
-		numbers[mod.Dir] = map[int]bool{}
-		modulePulls, pullErr := pullsForCommits(ctx, client, shas[mod.Path])
-		if pullErr != nil {
-			return "", stop("%s", pullErr.Error())
+	// Pull requests and diffs run before drafting. Show them, or the
+	// terminal stays blank until the first notes request.
+	err = c.Spinner(func(sp *nabat.Spinner) error {
+		for _, mod := range modules {
+			sp.SetText("Gathering release data for " + mod.Dir)
+			allowed = append(allowed, mod.Dir)
+			versions[mod.Dir] = mod.Version
+			numbers[mod.Dir] = map[int]bool{}
+			modulePulls, pullErr := pullsForCommits(ctx, client, shas[mod.Path])
+			if pullErr != nil {
+				return stop("%s", pullErr.Error())
+			}
+			kept := keepPulls(modulePulls, cats, ignore)
+			var block strings.Builder
+			for _, pull := range kept {
+				fmt.Fprintf(&block, "#%d %s\n", pull.Number, pull.Title)
+				numbers[mod.Dir][pull.Number] = true
+				aggregate = uniquePulls(aggregate, seenPull, pull)
+			}
+			spec := moduleRange(mod.Dir, latest[mod.Path])
+			diff, diffErr := repo.DiffRange(ctx, spec, mod.Dir)
+			if diffErr != nil {
+				return stop("%s", diffErr.Error())
+			}
+			promptModules = append(promptModules, releasenotes.PromptModule{
+				Name:     mod.Dir,
+				Previous: latest[mod.Path],
+				Version:  mod.Version,
+				Requires: requireLines(mod.Requires, byPath),
+				Commits:  strings.Join(subjects[mod.Path], "\n"),
+				Diff:     diff,
+				Pulls:    block.String(),
+			})
 		}
-		kept := keepPulls(modulePulls, cats, ignore)
-		var block strings.Builder
-		for _, pull := range kept {
-			fmt.Fprintf(&block, "#%d %s\n", pull.Number, pull.Title)
-			numbers[mod.Dir][pull.Number] = true
-			aggregate = uniquePulls(aggregate, seenPull, pull)
-		}
-		spec := moduleRange(mod.Dir, latest[mod.Path])
-		diff, diffErr := repo.DiffRange(ctx, spec, mod.Dir)
-		if diffErr != nil {
-			return "", stop("%s", diffErr.Error())
-		}
-		promptModules = append(promptModules, releasenotes.PromptModule{
-			Name:     mod.Dir,
-			Previous: latest[mod.Path],
-			Version:  mod.Version,
-			Requires: requireLines(mod.Requires, byPath),
-			Commits:  strings.Join(subjects[mod.Path], "\n"),
-			Diff:     diff,
-			Pulls:    block.String(),
-		})
+		sp.SetText("Gathered release data")
+
+		return nil
+	}, nabat.WithTitle("Gathering release data"))
+	if err != nil {
+		return "", err
 	}
 	doc.Pulls = aggregate
 	doc.NewContributors = newContributors(aggregate)
@@ -433,7 +444,7 @@ func modelNotes(c *nabat.Context, cfg ai.Config, repo *git.Repository, modules [
 	parsed := make([]releasenotes.ModelModule, 0, len(promptModules))
 	for _, mod := range promptModules {
 		prompt := commit.Redact(releasenotes.ModulePrompt(marker, mod))
-		raw, reqErr := requestNotes(c, cfg, "Drafting release notes for "+mod.Name, prompt)
+		raw, reqErr := requestNotes(c, cfg, "Drafting release notes for "+mod.Name, "Drafted release notes for "+mod.Name, prompt)
 		if reqErr != nil {
 			if errors.Is(reqErr, context.DeadlineExceeded) {
 				return "", stop("the release notes request for %s timed out after %s", mod.Name, ai.Timeout)
@@ -454,7 +465,7 @@ func modelNotes(c *nabat.Context, cfg ai.Config, repo *git.Repository, modules [
 		}
 	}
 	highlightPrompt := commit.Redact(releasenotes.HighlightsPrompt(marker, parsed))
-	rawHighlights, reqErr := requestNotes(c, cfg, "Drafting release highlights", highlightPrompt)
+	rawHighlights, reqErr := requestNotes(c, cfg, "Drafting release highlights", "Drafted release highlights", highlightPrompt)
 	if reqErr != nil {
 		if errors.Is(reqErr, context.DeadlineExceeded) {
 			return "", stop("the release highlights request timed out after %s", ai.Timeout)
@@ -485,17 +496,22 @@ func modelNotes(c *nabat.Context, cfg ai.Config, repo *git.Repository, modules [
 
 // requestNotes runs one model call under its own spinner.
 // A long notes request otherwise leaves the terminal looking idle.
-func requestNotes(c *nabat.Context, cfg ai.Config, title, prompt string) (string, error) {
+func requestNotes(c *nabat.Context, cfg ai.Config, title, done, prompt string) (string, error) {
 	var raw string
 	var timedOut bool
-	err := c.Spinner(func(*nabat.Spinner) error {
+	err := c.Spinner(func(sp *nabat.Spinner) error {
 		genCtx, cancel := context.WithTimeout(c.Context(), ai.Timeout)
 		defer cancel()
 		text, genErr := ai.Generate(genCtx, cfg, prompt)
 		raw = text
 		timedOut = errors.Is(genCtx.Err(), context.DeadlineExceeded)
+		if genErr != nil || timedOut {
+			return genErr
+		}
+		// The finished line stays on screen, so it should not still say "Drafting".
+		sp.SetText(done)
 
-		return genErr
+		return nil
 	}, nabat.WithTitle(title))
 	if timedOut {
 		return raw, context.DeadlineExceeded

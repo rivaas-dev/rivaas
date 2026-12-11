@@ -99,6 +99,14 @@ func TestParseModuleAndHighlights(t *testing.T) {
 	_, err = ParseModule(strings.Replace(raw, "Add a sentinel", "Add a sentinel @ada", 1), "app", nil)
 	require.Error(t, err)
 
+	copied := strings.Replace(raw, `"name": "app"`, `"name": "app", "version": "v0.22.0", "previous": "v0.21.0"`, 1)
+	copiedMod, err := ParseModule(copied, "app", nil)
+	require.NoError(t, err)
+	assert.Equal(t, "app", copiedMod.Name)
+
+	_, err = ParseModule(strings.Replace(raw, `"name": "app"`, `"name": "app", "summary": "no"`, 1), "app", nil)
+	require.Error(t, err)
+
 	highlights, err := ParseHighlights(`{"highlights":["A new sentinel reports a missing field"]}`, nil)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"A new sentinel reports a missing field"}, highlights)

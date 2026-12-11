@@ -1,5 +1,6 @@
 RIVAAS_TASK=release-notes
 Return one JSON object and no other text. The object is the one module in the module block.
+The object uses only name, changes, and migration. Do not copy version or previous into the object.
 name must be that module's name.
 changes holds only what that module's commits and diff support. Include every category key. Leave a category as an empty array when it does not apply. Put a new capability in features. Put an improvement to an existing capability in enhancements, including performance work and security hardening. Put a fix in fixed, including a security vulnerability fix. Put a dependency update in dependencies, including one that addresses a vulnerability. Do not invent a feature, a breaking change, a fix, or a dependency change.
 migration holds the steps a caller of that module must take. Use an empty array when the diff shows no caller change. Each step is one plain sentence. Do not add a heading, a bullet marker, or a GitHub alert.
