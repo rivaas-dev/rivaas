@@ -105,14 +105,16 @@ func TestParseModuleAndHighlights(t *testing.T) {
 	_, err = ParseModule(strings.Replace(raw, `"name": "app"`, `"name": "app", "summary": "no"`, 1), "app", nil)
 	require.Error(t, err)
 
-	highlights, err := ParseHighlights(`{"highlights":["A new sentinel reports a missing field"]}`, nil)
+	highlights, err := ParseHighlights(`{"highlights":[{"title":"Missing field","body":"A new sentinel reports a missing field","code":"errors.ErrMissing"}]}`, nil)
 	require.NoError(t, err)
-	assert.Equal(t, []string{"A new sentinel reports a missing field"}, highlights)
+	assert.Equal(t, []Highlight{{Title: "Missing field", Body: "A new sentinel reports a missing field", Code: "errors.ErrMissing"}}, highlights)
 
-	_, err = ParseHighlights(`{"highlights":["See #12"]}`, nil)
+	_, err = ParseHighlights(`{"highlights":[{"title":"Pull","body":"See #12"}]}`, nil)
 	require.Error(t, err)
-	_, err = ParseHighlights(`{"highlights":["See #12"]}`, map[int]bool{12: true})
+	_, err = ParseHighlights(`{"highlights":[{"title":"Pull","body":"See #12"}]}`, map[int]bool{12: true})
 	require.NoError(t, err)
+	_, err = ParseHighlights(`{"highlights":[{"title":"Broken","body":"one\ntwo"}]}`, nil)
+	require.Error(t, err)
 }
 
 func TestCollapseKeepsBreakingAndDropsDirectiveNotes(t *testing.T) {
@@ -121,7 +123,7 @@ func TestCollapseKeepsBreakingAndDropsDirectiveNotes(t *testing.T) {
 		"name": "app",
 		"changes": {
 			"breaking": ["BindStrict was removed."],
-			"features": ["BindStrict was removed."],
+			"features": ["` + "`BindStrict`" + ` was removed."],
 			"enhancements": [],
 			"fixed": [],
 			"documentation": [],
@@ -142,11 +144,11 @@ func TestCollapseKeepsBreakingAndDropsDirectiveNotes(t *testing.T) {
 		assert.Equal(t, tc.want, mod.Changes[tc.key])
 	}
 
-	kept := DropCopiedHighlights([]string{
-		"BindStrict was removed.",
-		"Context bind methods replace BindStrict.",
+	kept := DropCopiedHighlights([]Highlight{
+		{Title: "Binding", Body: "`BindStrict` was removed."},
+		{Title: "Bind", Body: "Context bind methods replace BindStrict."},
 	}, []ModelModule{mod})
-	assert.Equal(t, []string{"Context bind methods replace BindStrict."}, kept)
+	assert.Equal(t, []Highlight{{Title: "Bind", Body: "Context bind methods replace BindStrict."}}, kept)
 }
 
 func TestParseModuleRejectsExtraFields(t *testing.T) {

@@ -339,7 +339,11 @@ func exampleReview() reviewData {
 
 func exampleDocument() releasenotes.Document {
 	return releasenotes.Document{
-		Highlights: []string{"Routes can set a timeout with WithRequestTimeout. WithTimeout has been removed."},
+		Highlights: []releasenotes.Highlight{{
+			Title: "Request timeouts",
+			Body:  "Routes can set a timeout with `WithRequestTimeout`. `WithTimeout` has been removed.",
+			Code:  "router.WithRequestTimeout(2 * time.Second)",
+		}},
 		Inventory: []releasenotes.InventoryRow{
 			{Dir: "app", Previous: "v0.12.0", Current: "v0.13.0", PrevTag: "app/v0.12.0", CurTag: "app/v0.13.0", Status: "Updated"},
 			{Dir: "binding", Previous: "v0.9.0", Current: "v0.9.1", PrevTag: "binding/v0.9.0", CurTag: "binding/v0.9.1", Status: "Updated"},
@@ -383,11 +387,10 @@ func releaseCategories() []releasenotes.Category {
 	}
 }
 
-const exampleMarkdown = `## Highlights
-
-- Routes can set a timeout with WithRequestTimeout. WithTimeout has been removed.
-
-## Module Versions
+var exampleMarkdown = "## Highlights\n\n### Request timeouts\n\n" +
+	"Routes can set a timeout with `WithRequestTimeout`. `WithTimeout` has been removed.\n\n" +
+	"```go\nrouter.WithRequestTimeout(2 * time.Second)\n```\n\n" +
+	`## Module Versions
 
 | Module | Previous | Current | Status | Changes |
 | --- | --- | --- | --- | --- |

@@ -112,7 +112,7 @@ func TestDraftReleaseCountsAndHighlightFailure(t *testing.T) {
 		efforts = append(efforts, got.Effort)
 		if strings.Contains(prompt, "RIVAAS_TASK=release-highlights") {
 			tasks = append(tasks, "release-highlights")
-			return `{"highlights":["Routes can set a timeout."]}`, nil
+			return `{"highlights":[{"title":"Request timeouts","body":"Routes can set a timeout."}]}`, nil
 		}
 		tasks = append(tasks, "release-notes")
 		name := "binding"
@@ -264,7 +264,7 @@ func TestRequestNotesSendsLowEffort(t *testing.T) {
 
 func TestHighlightNumberFailsBothPasses(t *testing.T) {
 	t.Parallel()
-	raw := `{"highlights":["See #9."],"modules":[]}`
+	raw := `{"highlights":[{"title":"Pull","body":"See #9."}],"modules":[]}`
 	edits := 0
 	_, err := AcceptNotes(raw, nil, map[string]map[int]bool{"app": {12: true}}, func(seed string) (string, error) {
 		edits++

@@ -23,7 +23,7 @@ import (
 
 func TestRenderExample(t *testing.T) {
 	t.Parallel()
-	raw := `{"highlights":["errors adds a sentinel for a missing field.","The application requires errors v0.8.0."],"modules":[{"name":"errors","changes":{"breaking":[],"features":["Add a sentinel for a missing field."],"enhancements":[],"fixed":[],"documentation":[],"dependencies":[]},"migration":[]},{"name":"app","changes":{"breaking":[],"features":[],"enhancements":["The application prints the validation field path."],"fixed":[],"documentation":[],"dependencies":["Require errors v0.8.0."]},"migration":[]}]}`
+	raw := `{"highlights":[{"title":"Missing field","body":"errors adds a sentinel for a missing field.","code":"errors.ErrMissing"},{"title":"Dependency","body":"The application requires errors v0.8.0."}],"modules":[{"name":"errors","changes":{"breaking":[],"features":["Add a sentinel for a missing field."],"enhancements":[],"fixed":[],"documentation":[],"dependencies":[]},"migration":[]},{"name":"app","changes":{"breaking":[],"features":[],"enhancements":["The application prints the validation field path."],"fixed":[],"documentation":[],"dependencies":["Require errors v0.8.0."]},"migration":[]}]}`
 	notes, err := Validate(raw, []string{"errors", "app"}, map[string]map[int]bool{
 		"errors": {},
 		"app":    {},
@@ -50,7 +50,7 @@ func TestRenderExample(t *testing.T) {
 
 func TestRejectsLogin(t *testing.T) {
 	t.Parallel()
-	raw := `{"highlights":["thanks @octocat"],"modules":[{"name":"errors","changes":{"breaking":[],"features":[],"enhancements":[],"fixed":[],"documentation":[],"dependencies":[]},"migration":[]}]}`
+	raw := `{"highlights":[{"title":"Thanks","body":"thanks @octocat"}],"modules":[{"name":"errors","changes":{"breaking":[],"features":[],"enhancements":[],"fixed":[],"documentation":[],"dependencies":[]},"migration":[]}]}`
 	_, err := Validate(raw, []string{"errors"}, map[string]map[int]bool{"errors": {}})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "contributor")
@@ -80,8 +80,17 @@ func exampleCategories() []Category {
 func exampleMarkdown(repo string) string {
 	return "## Highlights\n" +
 		"\n" +
-		"- errors adds a sentinel for a missing field.\n" +
-		"- The application requires errors v0.8.0.\n" +
+		"### Missing field\n" +
+		"\n" +
+		"errors adds a sentinel for a missing field.\n" +
+		"\n" +
+		"```go\n" +
+		"errors.ErrMissing\n" +
+		"```\n" +
+		"\n" +
+		"### Dependency\n" +
+		"\n" +
+		"The application requires errors v0.8.0.\n" +
 		"\n" +
 		"## Module Versions\n" +
 		"\n" +

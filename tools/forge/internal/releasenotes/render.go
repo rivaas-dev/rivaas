@@ -57,7 +57,7 @@ type Category struct {
 
 // Document is the rendered release body.
 type Document struct {
-	Highlights      []string
+	Highlights      []Highlight
 	Inventory       []InventoryRow
 	Modules         []ModuleChange
 	Migrations      map[string][]string
@@ -123,11 +123,33 @@ func renderHighlights(doc Document) string {
 		return "No highlights.\n"
 	}
 	var b strings.Builder
-	for _, line := range doc.Highlights {
-		fmt.Fprintf(&b, "- %s\n", line)
+	for i, item := range doc.Highlights {
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		fmt.Fprintf(&b, "### %s\n\n%s\n", item.Title, item.Body)
+		if code := highlightCode(item.Code); code != "" {
+			b.WriteString("\n```go\n")
+			b.WriteString(code)
+			b.WriteString("\n```\n")
+		}
 	}
 
 	return b.String()
+}
+
+func highlightCode(code string) string {
+	code = strings.TrimSpace(code)
+	if !strings.HasPrefix(code, "```") {
+		return code
+	}
+	_, rest, ok := strings.Cut(code, "\n")
+	if !ok {
+		return ""
+	}
+	rest = strings.TrimSpace(rest)
+	rest = strings.TrimSuffix(rest, "```")
+	return strings.TrimSpace(rest)
 }
 
 // SortedInventory returns the inventory in the order used by the GitHub table.

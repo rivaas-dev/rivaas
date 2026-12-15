@@ -59,9 +59,16 @@ var (
 	prRef   = regexp.MustCompile(`#([0-9]+)`)
 )
 
+// Highlight is one release-wide topic. Code is a Go usage example without a fence.
+type Highlight struct {
+	Title string `json:"title"`
+	Body  string `json:"body"`
+	Code  string `json:"code,omitempty"`
+}
+
 // ModelNotes is the JSON the model returns.
 type ModelNotes struct {
-	Highlights []string      `json:"highlights"`
+	Highlights []Highlight   `json:"highlights"`
 	Modules    []ModelModule `json:"modules"`
 }
 
@@ -169,7 +176,7 @@ func ParseModule(raw, name string, pullNumbers map[int]bool) (ModelModule, error
 
 // ParseHighlights reads the highlights object.
 // pullNumbers are the pull request numbers present in the module notes.
-func ParseHighlights(raw string, pullNumbers map[int]bool) ([]string, error) {
+func ParseHighlights(raw string, pullNumbers map[int]bool) ([]Highlight, error) {
 	raw = strings.TrimSpace(raw)
 	if err := rejectProse(raw); err != nil {
 		return nil, err
@@ -177,7 +184,7 @@ func ParseHighlights(raw string, pullNumbers map[int]bool) ([]string, error) {
 	dec := json.NewDecoder(strings.NewReader(raw))
 	dec.DisallowUnknownFields()
 	var doc struct {
-		Highlights []string `json:"highlights"`
+		Highlights []Highlight `json:"highlights"`
 	}
 	if err := dec.Decode(&doc); err != nil {
 		return nil, fmt.Errorf("the model did not return JSON: %w", err)
@@ -188,8 +195,10 @@ func ParseHighlights(raw string, pullNumbers map[int]bool) ([]string, error) {
 	if doc.Highlights == nil {
 		return nil, fmt.Errorf("the release notes are missing highlights")
 	}
-	if err := checkSentences(doc.Highlights); err != nil {
-		return nil, err
+	for _, item := range doc.Highlights {
+		if err := checkHighlight(item); err != nil {
+			return nil, err
+		}
 	}
 	if err := CheckHighlightNumbers(doc.Highlights, pullNumbers); err != nil {
 		return nil, err
@@ -198,9 +207,23 @@ func ParseHighlights(raw string, pullNumbers map[int]bool) ([]string, error) {
 	return doc.Highlights, nil
 }
 
+func checkHighlight(item Highlight) error {
+	if strings.TrimSpace(item.Title) == "" || strings.Contains(item.Title, "\n") {
+		return fmt.Errorf("the release notes contain an empty highlight title")
+	}
+	if strings.TrimSpace(item.Body) == "" || strings.Contains(item.Body, "\n") {
+		return fmt.Errorf("the release notes contain an empty highlight")
+	}
+	return nil
+}
+
 // CheckHighlightNumbers rejects a pull request number that is not in the allowlist.
-func CheckHighlightNumbers(highlights []string, pullNumbers map[int]bool) error {
-	for _, match := range prRef.FindAllStringSubmatch(strings.Join(highlights, "\n"), -1) {
+func CheckHighlightNumbers(highlights []Highlight, pullNumbers map[int]bool) error {
+	var text strings.Builder
+	for _, item := range highlights {
+		fmt.Fprintf(&text, "%s\n%s\n%s\n", item.Title, item.Body, item.Code)
+	}
+	for _, match := range prRef.FindAllStringSubmatch(text.String(), -1) {
 		var n int
 		if _, err := fmt.Sscanf(match[1], "%d", &n); err != nil {
 			return err
@@ -267,7 +290,7 @@ func collapseChanges(changes map[string][]string) {
 			if key == "dependencies" && directiveNote(item) {
 				continue
 			}
-			norm := strings.TrimSpace(item)
+			norm := sentenceKey(item)
 			if seen[norm] {
 				continue
 			}
@@ -295,23 +318,27 @@ func directiveNote(line string) bool {
 }
 
 // DropCopiedHighlights removes a highlight that repeats a module sentence.
-func DropCopiedHighlights(highlights []string, modules []ModelModule) []string {
+func DropCopiedHighlights(highlights []Highlight, modules []ModelModule) []Highlight {
 	seen := map[string]bool{}
 	for _, mod := range modules {
 		for _, items := range mod.Changes {
 			for _, item := range items {
-				seen[strings.TrimSpace(item)] = true
+				seen[sentenceKey(item)] = true
 			}
 		}
 	}
-	kept := make([]string, 0, len(highlights))
-	for _, line := range highlights {
-		if seen[strings.TrimSpace(line)] {
+	kept := make([]Highlight, 0, len(highlights))
+	for _, item := range highlights {
+		if seen[sentenceKey(item.Body)] {
 			continue
 		}
-		kept = append(kept, line)
+		kept = append(kept, item)
 	}
 	return kept
+}
+
+func sentenceKey(text string) string {
+	return strings.TrimSpace(strings.ReplaceAll(text, "`", ""))
 }
 
 func checkSentences(items []string) error {
