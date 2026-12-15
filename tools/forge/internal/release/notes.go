@@ -170,8 +170,8 @@ func countNoun(n int, one, many string) string {
 	return fmt.Sprintf("%d %s", n, many)
 }
 
-func phaseDetail(name string, index, total int, action string) string {
-	return fmt.Sprintf("%s · %d / %d · %s", name, index+1, total, action)
+func phaseDetail(name, action string) string {
+	return name + " · " + action
 }
 
 func unionNumbers(numbers map[string]map[int]bool) map[int]bool {
@@ -198,7 +198,7 @@ func draftRelease(c *nabat.Context, cfg ai.Config, repo *git.Repository, modules
 	seenPull := map[int]bool{}
 	err := runPhase(c, len(modules), "Gathering release data", "Gathered release data for "+countNoun(len(modules), "module", "modules"), func(ctx context.Context, i int, p *nabat.Progress) error {
 		mod := modules[i]
-		p.SetDetail(phaseDetail(mod.Dir, i, len(modules), "Reading pull requests and diff"))
+		p.SetDetail(phaseDetail(mod.Dir, "Reading pull requests and diff"))
 		promptMod, kept, moduleNumbers, gatherErr := gatherOne(ctx, repo, pulls, mod, shas[mod.Path], latest[mod.Path], subjects[mod.Path], byPath, cats, ignore)
 		if gatherErr != nil {
 			return gatherErr
@@ -221,7 +221,7 @@ func draftRelease(c *nabat.Context, cfg ai.Config, repo *git.Repository, modules
 	parsed := make([]releasenotes.ModelModule, 0, len(promptModules))
 	err = runPhase(c, len(promptModules)+1, "Generating release notes", "Generated release note drafts", func(ctx context.Context, i int, p *nabat.Progress) error {
 		if i == len(promptModules) {
-			p.SetDetail(phaseDetail("Highlights", i, len(promptModules)+1, "Summarizing the release"))
+			p.SetDetail(phaseDetail("Highlights", "Summarizing the release"))
 			raw, reqErr := requestNotes(ctx, cfg, releasenotes.HighlightsPrompt(marker, parsed), gen)
 			if reqErr != nil {
 				return noteFailure(ctx, reqErr, fmt.Sprintf("the release highlights request timed out after %s", ai.Timeout), "release highlights")
@@ -234,7 +234,7 @@ func draftRelease(c *nabat.Context, cfg ai.Config, repo *git.Repository, modules
 			return nil
 		}
 		mod := promptModules[i]
-		p.SetDetail(phaseDetail(mod.Name, i, len(promptModules)+1, "Drafting module notes"))
+		p.SetDetail(phaseDetail(mod.Name, "Drafting module notes"))
 		raw, reqErr := requestNotes(ctx, cfg, releasenotes.ModulePrompt(marker, mod), gen)
 		if reqErr != nil {
 			return noteFailure(ctx, reqErr, fmt.Sprintf("the release notes request for %s timed out after %s", mod.Name, ai.Timeout), "release notes for "+mod.Name)

@@ -99,10 +99,8 @@ func TestParseModuleAndHighlights(t *testing.T) {
 	_, err = ParseModule(strings.Replace(raw, "Add a sentinel", "Add a sentinel @ada", 1), "app", nil)
 	require.Error(t, err)
 
-	copied := strings.Replace(raw, `"name": "app"`, `"name": "app", "version": "v0.22.0", "previous": "v0.21.0"`, 1)
-	copiedMod, err := ParseModule(copied, "app", nil)
-	require.NoError(t, err)
-	assert.Equal(t, "app", copiedMod.Name)
+	_, err = ParseModule(strings.Replace(raw, `"name": "app"`, `"name": "app", "version": "v0.22.0", "previous": "v0.21.0"`, 1), "app", nil)
+	require.Error(t, err)
 
 	_, err = ParseModule(strings.Replace(raw, `"name": "app"`, `"name": "app", "summary": "no"`, 1), "app", nil)
 	require.Error(t, err)
@@ -149,6 +147,24 @@ func TestCollapseKeepsBreakingAndDropsDirectiveNotes(t *testing.T) {
 		"Context bind methods replace BindStrict.",
 	}, []ModelModule{mod})
 	assert.Equal(t, []string{"Context bind methods replace BindStrict."}, kept)
+}
+
+func TestParseModuleRejectsExtraFields(t *testing.T) {
+	t.Parallel()
+	body := `"changes":{"breaking":[],"features":[],"enhancements":[],"fixed":[],"documentation":[],"dependencies":[]},"migration":[]`
+	for _, tc := range []struct {
+		name, raw string
+	}{
+		{"flat breaking", `{"name":"openapi","breaking":["Operation was renamed."],"migration":[]}`},
+		{"version", `{"name":"openapi","version":"v0.22.0",` + body + `}`},
+		{"previous", `{"name":"openapi","previous":"v0.21.0",` + body + `}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := ParseModule(tc.raw, "openapi", nil)
+			require.Error(t, err)
+		})
+	}
 }
 
 func TestDirectiveNote(t *testing.T) {

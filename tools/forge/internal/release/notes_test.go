@@ -295,8 +295,8 @@ func TestRunPhaseCompletion(t *testing.T) {
 	}{
 		{
 			name: "success",
-			step: func(_ context.Context, i int, p *nabat.Progress) error {
-				p.SetDetail(phaseDetail("binding", i, 2, "Drafting module notes"))
+			step: func(_ context.Context, _ int, p *nabat.Progress) error {
+				p.SetDetail(phaseDetail("binding", "Drafting module notes"))
 				return nil
 			},
 		},
@@ -332,13 +332,12 @@ func TestPhaseDetailCounts(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		name, action, want string
-		index, total       int
 	}{
-		{"middleware/methodoverride", "Drafting module notes", "middleware/methodoverride · 2 / 24 · Drafting module notes", 1, 24},
-		{"binding", "Reading pull requests and diff", "binding · 1 / 1 · Reading pull requests and diff", 0, 1},
-		{"Highlights", "Summarizing the release", "Highlights · 4 / 4 · Summarizing the release", 3, 4},
+		{"middleware/methodoverride", "Drafting module notes", "middleware/methodoverride · Drafting module notes"},
+		{"binding", "Reading pull requests and diff", "binding · Reading pull requests and diff"},
+		{"Highlights", "Summarizing the release", "Highlights · Summarizing the release"},
 	} {
-		assert.Equal(t, tc.want, phaseDetail(tc.name, tc.index, tc.total, tc.action))
+		assert.Equal(t, tc.want, phaseDetail(tc.name, tc.action))
 	}
 }
 
