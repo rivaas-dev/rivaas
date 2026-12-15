@@ -38,7 +38,7 @@ var promptTemplate string
 const diffLimit = 20000
 
 // generateTimeout is how long Generate waits for the model. Tests shorten it.
-var generateTimeout = 60 * time.Second
+var generateTimeout = 3 * time.Minute
 
 // Message is the subject and body returned by the model.
 type Message struct {
@@ -51,6 +51,7 @@ type Message struct {
 func Generate(ctx context.Context, cfg ai.Config, prompt string) (Message, error) {
 	ctx, cancel := context.WithTimeout(ctx, generateTimeout)
 	defer cancel()
+	cfg.Effort = ai.EffortLow
 	text, err := ai.Generate(ctx, cfg, prompt)
 	if err != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
@@ -181,6 +182,11 @@ func DiffText(ctx context.Context, repo *git.Repository, changes []git.Change) (
 	}
 
 	return capDiff(Redact(b.String())), nil
+}
+
+// BoundDiff redacts a diff and caps it for a model prompt.
+func BoundDiff(text string) string {
+	return capDiff(Redact(text))
 }
 
 func capDiff(text string) string {

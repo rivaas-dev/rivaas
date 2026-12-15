@@ -77,13 +77,19 @@ func TestXAIResponsesEndpoint(t *testing.T) {
 			return
 		}
 		var payload struct {
-			Model string `json:"model"`
+			Model     string `json:"model"`
+			Reasoning struct {
+				Effort string `json:"effort"`
+			} `json:"reasoning"`
 		}
 		if err = json.Unmarshal(body, &payload); err != nil {
 			t.Error(err)
 			return
 		}
 		model = payload.Model
+		if payload.Reasoning.Effort != "" {
+			t.Errorf("effort = %q, want the model default", payload.Reasoning.Effort)
+		}
 		if path != "/v1/responses" {
 			http.Error(w, "wrong path "+path, http.StatusBadRequest)
 			return

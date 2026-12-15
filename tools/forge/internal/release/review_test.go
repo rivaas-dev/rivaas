@@ -1,0 +1,361 @@
+// Copyright 2026 The Rivaas Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package release
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
+	"nabat.dev/nabat"
+	"nabat.dev/nabat/nabattest"
+
+	"rivaas.dev/tools/forge/internal/git"
+	"rivaas.dev/tools/forge/internal/releasenotes"
+)
+
+func TestReviewNavigationAndCancel(t *testing.T) {
+	t.Parallel()
+	view := exampleReview()
+	var choices []string
+	choose := func(_ *nabat.Context, _ string, _ []string, _ string) (string, error) {
+		next := []string{
+			"Review release notes",
+			"Highlights",
+			"Back",
+			"Review tag messages",
+			"Review dependency updates",
+			"Cancel release",
+		}
+		if len(choices) >= len(next) {
+			return "", errors.New("too many choices")
+		}
+		item := next[len(choices)]
+		choices = append(choices, item)
+		return item, nil
+	}
+	streams, _, out, _ := nabattest.NewIO()
+	app := nabat.MustNew("forge", nabat.WithIO(streams))
+	c := nabattest.Context(t, app)
+	ok, err := review(c, &view, choose, func(*nabat.Context) (bool, error) {
+		t.Fatal("confirm")
+		return false, nil
+	})
+	require.NoError(t, err)
+	assert.False(t, ok)
+	assert.Contains(t, out.String(), "Routes can set a timeout")
+	assert.Contains(t, out.String(), "Tag message available after the dependency commit.")
+	assert.Contains(t, out.String(), "1 dependency commit required")
+	assert.NotContains(t, out.String(), "\r")
+
+	sentinel := errors.New("confirm failed")
+	_, err = review(c, &view, func(*nabat.Context, string, []string, string) (string, error) {
+		return "Continue to confirmation", nil
+	}, func(*nabat.Context) (bool, error) {
+		return false, sentinel
+	})
+	require.ErrorIs(t, err, sentinel)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	c.SetContext(ctx)
+	ok, err = review(c, &view, func(*nabat.Context, string, []string, string) (string, error) {
+		return "Continue to confirmation", nil
+	}, func(*nabat.Context) (bool, error) {
+		return false, nil
+	})
+	require.ErrorIs(t, err, context.Canceled)
+	assert.False(t, ok)
+}
+
+func TestShowConfirmationWriteError(t *testing.T) {
+	t.Parallel()
+	app := nabat.MustNew("forge", nabat.WithIO(nabat.NewIO(os.Stdin, failWriter{}, io.Discard)))
+	c := nabattest.Context(t, app)
+	err := showConfirmation(c, exampleReview())
+	require.ErrorIs(t, err, errWrite)
+	assert.NotContains(t, err.Error(), `Type "release" to confirm`)
+}
+
+func TestSummaryTableAndNarrowFields(t *testing.T) {
+	t.Parallel()
+	streams, _, out, _ := nabattest.NewIO()
+	app := nabat.MustNew("forge", nabat.WithIO(streams))
+	c := nabattest.Context(t, app)
+	showSummary(c, exampleReview())
+	assert.Contains(t, out.String(), "Module")
+	assert.Contains(t, out.String(), "Commit + tag")
+	assert.NotContains(t, out.String(), "\r")
+
+	ptmx, pts := openNarrowTTY(t)
+	app = nabat.MustNew("forge", nabat.WithIO(nabat.NewIO(pts, pts, io.Discard)))
+	c = nabattest.Context(t, app)
+	require.Less(t, c.IO().TerminalWidth(), 64)
+	showSummary(c, exampleReview())
+	var buf [4096]byte
+	require.NoError(t, ptmx.SetReadDeadline(time.Now().Add(time.Second)))
+	n, err := ptmx.Read(buf[:])
+	require.NoError(t, err)
+	text := string(buf[:n])
+	assert.Contains(t, text, "Module")
+	assert.Contains(t, text, "binding")
+	assert.NotContains(t, text, "| Module |")
+}
+
+func TestGoDirectiveWarnings(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		next, prev string
+		up         bool
+	}{
+		{"1.27.0", "1.26", true},
+		{"1.27.0", "1.27", false},
+	} {
+		up, err := goIncreased(tc.next, tc.prev)
+		require.NoError(t, err)
+		assert.Equal(t, tc.up, up)
+	}
+
+	root := gitRepo(t)
+	writeFile(t, filepath.Join(root, "binding", "go.mod"), "module rivaas.dev/binding\n\ngo 1.26\n")
+	gitAdd(t, root, "add", ".")
+	gitAdd(t, root, "commit", "-m", "base")
+	gitAdd(t, root, "tag", "binding/v0.9.0")
+	repo, err := git.Open(context.Background(), root)
+	require.NoError(t, err)
+	modules := []PlanModule{{Path: "rivaas.dev/binding", Dir: "binding"}}
+	files := map[string]ModuleFile{"rivaas.dev/binding": {Path: "rivaas.dev/binding", Dir: "binding", Go: "1.27.0"}}
+	info, warnings, err := goLines(context.Background(), repo, modules, files, map[string]string{"rivaas.dev/binding": "v0.9.0"})
+	require.NoError(t, err)
+	assert.Empty(t, info)
+	assert.Equal(t, []string{"Go version  binding requires Go 1.27.0 or later."}, warnings)
+
+	files["rivaas.dev/binding"] = ModuleFile{Path: "rivaas.dev/binding", Dir: "binding", Go: "1.27.0"}
+	writeFile(t, filepath.Join(root, "binding", "go.mod"), "module rivaas.dev/binding\n\ngo 1.27\n")
+	gitAdd(t, root, "add", ".")
+	gitAdd(t, root, "commit", "-m", "go")
+	gitAdd(t, root, "tag", "-f", "binding/v0.9.0")
+	_, warnings, err = goLines(context.Background(), repo, modules, files, map[string]string{"rivaas.dev/binding": "v0.9.0"})
+	require.NoError(t, err)
+	assert.Empty(t, warnings)
+
+	_, warnings, err = goLines(context.Background(), repo, modules, files, map[string]string{"rivaas.dev/binding": "v9.9.9"})
+	require.NoError(t, err)
+	assert.Empty(t, warnings)
+
+	info, warnings, err = goLines(context.Background(), repo, modules, files, nil)
+	require.NoError(t, err)
+	assert.Empty(t, warnings)
+	assert.Equal(t, []string{"binding requires Go 1.27.0 or later."}, info)
+}
+
+func TestFourModuleDraft(t *testing.T) {
+	t.Parallel()
+	doc := exampleDocument()
+	drafted, err := releasenotes.Draft(doc)
+	require.NoError(t, err)
+	assert.Equal(t, exampleMarkdown, drafted.Markdown)
+	assert.NotContains(t, drafted.Markdown, "app: update dependencies")
+	assert.Equal(t, []string{"Breaking change  router The legacy WithTimeout option has been removed."}, drafted.Breaking)
+	var titles []string
+	for _, section := range drafted.Sections {
+		titles = append(titles, section.Title)
+	}
+	assert.Equal(t, []string{"Highlights", "Module Versions", "Module Changes", "Migration Guide", "What's Changed", "Full Changelog"}, titles)
+	assert.Contains(t, drafted.Sections[2].Markdown, "Migration\nReplace WithTimeout(d) with WithRequestTimeout(d).")
+	assert.NotContains(t, drafted.Markdown, "\nMigration\n")
+}
+
+func exampleReview() reviewData {
+	doc := exampleDocument()
+	drafted, err := releasenotes.Draft(doc)
+	if err != nil {
+		panic(err)
+	}
+	return reviewData{
+		Plan: Plan{
+			Remote: "upstream", Branch: "main", ProjectName: "Rivaas 2026.12.14",
+			ProjectTag: "release-2026.12.14", Notes: drafted.Markdown,
+			Modules: []PlanModule{
+				{Path: "rivaas.dev/binding", Dir: "binding", Version: "v0.9.1", Tag: "binding/v0.9.1"},
+				{Path: "rivaas.dev/router", Dir: "router", Version: "v0.16.0", Tag: "router/v0.16.0"},
+				{Path: "rivaas.dev/validation", Dir: "validation", Version: "v0.7.2", Tag: "validation/v0.7.2"},
+				{Path: "rivaas.dev/app", Dir: "app", Version: "v0.13.0", Tag: "app/v0.13.0", NeedsCommit: true, Requires: map[string]string{
+					"rivaas.dev/binding": "v0.9.1", "rivaas.dev/router": "v0.16.0", "rivaas.dev/validation": "v0.7.2",
+				}},
+			},
+		},
+		Files: map[string]ModuleFile{"rivaas.dev/app": {Requires: map[string]string{
+			"rivaas.dev/binding": "v0.9.0", "rivaas.dev/router": "v0.15.1", "rivaas.dev/validation": "v0.7.1",
+		}}},
+		Previous: map[string]string{
+			"rivaas.dev/binding": "v0.9.0", "rivaas.dev/router": "v0.15.1",
+			"rivaas.dev/validation": "v0.7.1", "rivaas.dev/app": "v0.12.0",
+		},
+		Messages: map[string]string{
+			"binding":    "binding v0.9.1\n",
+			"router":     "router v0.16.0\n",
+			"validation": "validation v0.7.2\n",
+		},
+		ProjectMessage: "Rivaas 2026.12.14\n",
+		Bump: map[string]string{
+			"rivaas.dev/binding": "patch", "rivaas.dev/router": "minor",
+			"rivaas.dev/validation": "patch", "rivaas.dev/app": "minor",
+		},
+		Sections: drafted.Sections,
+		Warnings: drafted.Breaking,
+	}
+}
+
+func exampleDocument() releasenotes.Document {
+	return releasenotes.Document{
+		Highlights: []string{"Routes can set a timeout with WithRequestTimeout. WithTimeout has been removed."},
+		Inventory: []releasenotes.InventoryRow{
+			{Dir: "app", Previous: "v0.12.0", Current: "v0.13.0", PrevTag: "app/v0.12.0", CurTag: "app/v0.13.0", Status: "Updated"},
+			{Dir: "binding", Previous: "v0.9.0", Current: "v0.9.1", PrevTag: "binding/v0.9.0", CurTag: "binding/v0.9.1", Status: "Updated"},
+			{Dir: "router", Previous: "v0.15.1", Current: "v0.16.0", PrevTag: "router/v0.15.1", CurTag: "router/v0.16.0", Status: "Updated"},
+			{Dir: "validation", Previous: "v0.7.1", Current: "v0.7.2", PrevTag: "validation/v0.7.1", CurTag: "validation/v0.7.2", Status: "Updated"},
+		},
+		Modules: []releasenotes.ModuleChange{
+			{Dir: "binding", Version: "v0.9.1", Changes: emptyChanges()},
+			{Dir: "router", Version: "v0.16.0", Changes: map[string][]string{
+				"breaking": {"The legacy WithTimeout option has been removed."},
+				"features": {"Set a timeout for each route with WithRequestTimeout."},
+			}},
+			{Dir: "validation", Version: "v0.7.2", Changes: emptyChanges()},
+			{Dir: "app", Version: "v0.13.0", Changes: map[string][]string{
+				"dependencies": {"Update binding to v0.9.1, router to v0.16.0, and validation to v0.7.2."},
+			}},
+		},
+		Migrations:      map[string][]string{"router": {"Replace WithTimeout(d) with WithRequestTimeout(d)."}},
+		Categories:      releaseCategories(),
+		RepoURL:         repoURL,
+		PreviousProject: "release-2026.12.13",
+		ProjectTag:      "release-2026.12.14",
+	}
+}
+
+func emptyChanges() map[string][]string {
+	return map[string][]string{
+		"breaking": {}, "features": {}, "enhancements": {}, "fixed": {}, "documentation": {}, "dependencies": {},
+	}
+}
+
+func releaseCategories() []releasenotes.Category {
+	return []releasenotes.Category{
+		{Title: "Breaking Changes", Labels: []string{"breaking-change"}},
+		{Title: "New Features", Labels: []string{"feature"}},
+		{Title: "Enhancements", Labels: []string{"enhancement"}},
+		{Title: "Bug Fixes", Labels: []string{"bug"}},
+		{Title: "Documentation", Labels: []string{"documentation"}},
+		{Title: "Dependencies", Labels: []string{"dependencies"}},
+		{Title: "Other Changes", Labels: []string{"*"}},
+	}
+}
+
+const exampleMarkdown = `## Highlights
+
+- Routes can set a timeout with WithRequestTimeout. WithTimeout has been removed.
+
+## Module Versions
+
+| Module | Previous | Current | Status | Changes |
+| --- | --- | --- | --- | --- |
+| app | [v0.12.0](https://github.com/rivaas-dev/rivaas/releases/tag/app/v0.12.0) | [v0.13.0](https://github.com/rivaas-dev/rivaas/releases/tag/app/v0.13.0) | Updated | [Compare](https://github.com/rivaas-dev/rivaas/compare/app/v0.12.0...app/v0.13.0) |
+| binding | [v0.9.0](https://github.com/rivaas-dev/rivaas/releases/tag/binding/v0.9.0) | [v0.9.1](https://github.com/rivaas-dev/rivaas/releases/tag/binding/v0.9.1) | Updated | [Compare](https://github.com/rivaas-dev/rivaas/compare/binding/v0.9.0...binding/v0.9.1) |
+| router | [v0.15.1](https://github.com/rivaas-dev/rivaas/releases/tag/router/v0.15.1) | [v0.16.0](https://github.com/rivaas-dev/rivaas/releases/tag/router/v0.16.0) | Updated | [Compare](https://github.com/rivaas-dev/rivaas/compare/router/v0.15.1...router/v0.16.0) |
+| validation | [v0.7.1](https://github.com/rivaas-dev/rivaas/releases/tag/validation/v0.7.1) | [v0.7.2](https://github.com/rivaas-dev/rivaas/releases/tag/validation/v0.7.2) | Updated | [Compare](https://github.com/rivaas-dev/rivaas/compare/validation/v0.7.1...validation/v0.7.2) |
+
+## Module Changes
+
+### binding v0.9.1
+
+No notable changes.
+
+### router v0.16.0
+
+#### Breaking Changes
+
+- The legacy WithTimeout option has been removed.
+
+#### New Features
+
+- Set a timeout for each route with WithRequestTimeout.
+
+### validation v0.7.2
+
+No notable changes.
+
+### app v0.13.0
+
+#### Dependencies
+
+- Update binding to v0.9.1, router to v0.16.0, and validation to v0.7.2.
+
+## Migration Guide
+
+### router
+
+> [!TIP]
+> **Migration**
+>
+> Replace WithTimeout(d) with WithRequestTimeout(d).
+
+## What's Changed
+
+No pull requests in this release.
+
+## Full Changelog
+
+**Full Changelog**: https://github.com/rivaas-dev/rivaas/compare/release-2026.12.13...release-2026.12.14
+`
+
+var errWrite = errors.New("write failed")
+
+type failWriter struct{}
+
+func (failWriter) Write([]byte) (int, error) { return 0, errWrite }
+
+func openNarrowTTY(t *testing.T) (*os.File, *os.File) {
+	t.Helper()
+	ptmx, err := os.OpenFile("/dev/ptmx", os.O_RDWR, 0)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		if closeErr := ptmx.Close(); closeErr != nil {
+			t.Errorf("close ptmx: %v", closeErr)
+		}
+	})
+	fd := int(ptmx.Fd())
+	require.NoError(t, unix.IoctlSetPointerInt(fd, unix.TIOCSPTLCK, 0))
+	n, err := unix.IoctlGetInt(fd, unix.TIOCGPTN)
+	require.NoError(t, err)
+	pts, err := os.OpenFile(fmt.Sprintf("/dev/pts/%d", n), os.O_RDWR|unix.O_NOCTTY, 0)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		if closeErr := pts.Close(); closeErr != nil {
+			t.Errorf("close pts: %v", closeErr)
+		}
+	})
+	require.NoError(t, unix.IoctlSetWinsize(int(pts.Fd()), unix.TIOCSWINSZ, &unix.Winsize{Row: 24, Col: 40}))
+	return ptmx, pts
+}

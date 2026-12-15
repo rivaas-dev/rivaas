@@ -42,10 +42,10 @@ func (v versionChoice) String() string {
 	}
 }
 
-func chooseVersion(c *nabat.Context, dir, modulePath, latest string, messages, reasons []string) (string, error) {
+func chooseVersion(c *nabat.Context, dir, modulePath, latest string, messages, reasons []string, index, total int) (string, string, error) {
 	offered, err := Offered(latest, modulePath)
 	if err != nil {
-		return "", stop("%s", err.Error())
+		return "", "", stop("%s", err.Error())
 	}
 	choices := make([]versionChoice, 0, len(offered)+1)
 	var fallback versionChoice
@@ -61,39 +61,39 @@ func chooseVersion(c *nabat.Context, dir, modulePath, latest string, messages, r
 	// The leading newline is in that note too, so the gap above a later module
 	// leaves with the menu and does not stay between confirmation lines.
 	choice := fallback
-	title, body := versionNote(dir, latest, messages, reasons)
+	title, body := versionNote(dir, latest, messages, reasons, index, total)
 	err = c.Form(
 		nabat.WithFormNote("\n"+title, body),
-		nabat.WithSelectField(&choice, "Select next version:", "", choices, fallback),
+		nabat.WithSelectField(&choice, "Select next version", "", choices, fallback),
 	)
 	if err != nil {
-		return "", stop("%s", err.Error())
+		return "", "", stop("%s", err.Error())
 	}
 	version := choice.Version
 	kind := choice.Kind
 	if choice.Kind == "custom" {
 		raw, inputErr := c.TextInput("Version")
 		if inputErr != nil {
-			return "", stop("%s", inputErr.Error())
+			return "", "", stop("%s", inputErr.Error())
 		}
 		version, err = ValidateCustom(raw, latest, modulePath)
 		if err != nil {
-			return "", stop("%s", err.Error())
+			return "", "", stop("%s", err.Error())
 		}
 		kind = "custom"
 	} else if _, err = ValidateCustom(version, latest, modulePath); err != nil {
-		return "", stop("%s", err.Error())
+		return "", "", stop("%s", err.Error())
 	}
 	prev := latest
 	if prev == "" {
 		prev = "initial"
 	}
-	c.Success(fmt.Sprintf("%-8s %s -> %s  (%s)", dir, prev, version, kind))
+	c.Success(fmt.Sprintf("%-8s %s → %s   %s", dir, prev, version, kind))
 
-	return version, nil
+	return version, kind, nil
 }
 
-func versionNote(dir, latest string, messages, reasons []string) (string, string) {
+func versionNote(dir, latest string, messages, reasons []string, index, total int) (string, string) {
 	label := "initial release"
 	if latest != "" {
 		label = latest
@@ -104,12 +104,12 @@ func versionNote(dir, latest string, messages, reasons []string) (string, string
 	case latest == "" && len(cleaned) == 0:
 		lines = append(lines, "This is the initial release. This module has no commits yet.")
 	case latest == "":
-		lines = append(lines, fmt.Sprintf("This is the initial release. %d commits:", len(cleaned)))
+		lines = append(lines, fmt.Sprintf("This is the initial release. %d commits", len(cleaned)))
 		lines = append(lines, noteItems(cleaned)...)
 	case len(cleaned) == 0:
 		lines = append(lines, "No unreleased commits.")
 	default:
-		lines = append(lines, fmt.Sprintf("%d unreleased commits:", len(cleaned)))
+		lines = append(lines, fmt.Sprintf("%d unreleased commits", len(cleaned)))
 		lines = append(lines, noteItems(cleaned)...)
 	}
 	if len(reasons) > 0 {
@@ -117,7 +117,7 @@ func versionNote(dir, latest string, messages, reasons []string) (string, string
 		lines = append(lines, noteItems(reasons)...)
 	}
 
-	return dir + " (" + label + ")", escapeNote(strings.Join(lines, "\n"))
+	return dir + " · " + label + "    " + fmt.Sprintf("%d / %d", index, total), escapeNote(strings.Join(lines, "\n"))
 }
 
 func noteItems(items []string) []string {

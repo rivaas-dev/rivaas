@@ -155,6 +155,18 @@ func (r *Repository) DiffUntracked(ctx context.Context, path string) (string, er
 	return "", fmt.Errorf("git diff: %w: %s", err, msg)
 }
 
+// Blob reads a file from a commit. It is not used to classify untracked paths.
+func (r *Repository) Blob(ctx context.Context, rev, path string) ([]byte, error) {
+	if rev == "" || path == "" {
+		return nil, fmt.Errorf("git show needs a revision and a path")
+	}
+	out, err := r.run(ctx, nil, "show", rev+":"+path)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // Deleted lists paths removed in the work tree or already staged for deletion.
 // git ls-files -d covers unstaged work-tree removals. Staged removals from
 // git rm need diff --cached --diff-filter=D.

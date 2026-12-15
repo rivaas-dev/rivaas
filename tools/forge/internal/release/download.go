@@ -45,7 +45,9 @@ func download(ctx context.Context, module, version string, run goRunner, tries i
 			select {
 			case <-ctx.Done():
 				timer.Stop()
-
+				if last != nil {
+					return fmt.Errorf("%w: %w", ctx.Err(), last)
+				}
 				return ctx.Err()
 			case <-timer.C:
 			}
@@ -56,7 +58,7 @@ func download(ctx context.Context, module, version string, run goRunner, tries i
 
 			continue
 		}
-		ver, err := downloadVersion(out)
+		ver, err := downloadVersion(module, out)
 		if err != nil {
 			last = err
 
@@ -74,16 +76,27 @@ func download(ctx context.Context, module, version string, run goRunner, tries i
 	return last
 }
 
-func downloadVersion(out []byte) (string, error) {
+func downloadVersion(module string, out []byte) (string, error) {
 	dec := json.NewDecoder(bytes.NewReader(out))
 	for dec.More() {
 		var row struct {
+			Path    string
 			Version string
+			Error   string
 		}
 		if err := dec.Decode(&row); err != nil {
 			return "", err
 		}
+		if row.Error != "" {
+			return "", fmt.Errorf("%s", row.Error)
+		}
+		if row.Path != "" && row.Path != module {
+			return "", fmt.Errorf("download path is %s, want %s", row.Path, module)
+		}
 		if row.Version != "" {
+			if row.Path == "" {
+				return "", fmt.Errorf("download json has no path")
+			}
 			return row.Version, nil
 		}
 	}

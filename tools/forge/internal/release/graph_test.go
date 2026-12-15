@@ -54,6 +54,67 @@ func TestCycle(t *testing.T) {
 	assert.Contains(t, err.Error(), "cycle")
 }
 
+func TestReleaseSetShapes(t *testing.T) {
+	t.Parallel()
+	binding := "rivaas.dev/binding"
+	router := "rivaas.dev/router"
+	validation := "rivaas.dev/validation"
+	app := "rivaas.dev/app"
+	recovery := "rivaas.dev/middleware/recovery"
+	other := "rivaas.dev/logging"
+	mods := []Module{
+		{Path: binding, Dir: "binding"},
+		{Path: router, Dir: "router"},
+		{Path: validation, Dir: "validation"},
+		{Path: recovery, Dir: "middleware/recovery"},
+		{Path: app, Dir: "app"},
+		{Path: other, Dir: "logging"},
+	}
+	requires := map[string][]string{
+		recovery: {router},
+		app:      {binding, router, validation, recovery},
+	}
+	order, err := Build(mods, requires)
+	require.NoError(t, err)
+	edges := map[string][]string{
+		binding:    {app},
+		router:     {recovery, app},
+		validation: {app},
+		recovery:   {app},
+	}
+	set := ReleaseSet(order, map[string]bool{binding: true, router: true}, edges)
+	assert.Equal(t, []string{binding, router, recovery, app}, set)
+	assert.NotContains(t, set, other)
+	assert.NotContains(t, set, validation)
+
+	chainOrder, err := Build(
+		[]Module{{Path: "a", Dir: "a"}, {Path: "b", Dir: "b"}, {Path: "c", Dir: "c"}},
+		map[string][]string{"b": {"a"}, "c": {"b"}},
+	)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"a", "b", "c"}, chainOrder)
+
+	files := map[string]ModuleFile{
+		binding: {Path: binding, Dir: "binding"},
+		router:  {Path: router, Dir: "router"},
+		app: {
+			Path: app, Dir: "app", Direct: []string{binding, router, other},
+			Requires: map[string]string{binding: "v0.9.0", router: "v0.15.0", other: "v0.1.0"},
+		},
+	}
+	selected := map[string]string{binding: "v0.9.1", router: "v0.15.0", app: "v0.13.0"}
+	planned, err := plannedModules([]string{binding, router, app}, files, selected)
+	require.NoError(t, err)
+	var commits int
+	for _, mod := range planned {
+		if mod.NeedsCommit {
+			commits++
+			assert.Equal(t, map[string]string{binding: "v0.9.1"}, mod.Requires)
+		}
+	}
+	assert.Equal(t, 1, commits)
+}
+
 func indexOf(list []string, want string) int {
 	for i, item := range list {
 		if item == want {

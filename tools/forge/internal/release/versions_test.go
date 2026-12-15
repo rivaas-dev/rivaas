@@ -17,6 +17,7 @@ package release
 import (
 	"testing"
 
+	"github.com/Masterminds/semver/v3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -43,6 +44,50 @@ func TestCandidates(t *testing.T) {
 	assert.Equal(t, "v1.0.0", major)
 }
 
+func TestRequireDirectionAndPlannedModules(t *testing.T) {
+	t.Parallel()
+	app := "rivaas.dev/app"
+	dep := "rivaas.dev/binding"
+	cases := []struct {
+		name, current, next string
+		want                map[string]string
+		commit              bool
+		code                int
+		invalid             bool
+		text                []string
+	}{
+		{name: "upgrade", current: "v0.9.0", next: "v0.9.1", want: map[string]string{dep: "v0.9.1"}, commit: true},
+		{name: "unchanged", current: "v0.9.0", next: "v0.9.0", want: map[string]string{}},
+		{name: "downgrade", current: "v0.9.2", next: "v0.9.1", code: 3, text: []string{"v0.9.2", "v0.9.1"}},
+		{name: "invalid", current: "nope", next: "v0.9.1", code: 3, invalid: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			files := map[string]ModuleFile{app: {
+				Path: app, Dir: "app", Direct: []string{dep},
+				Requires: map[string]string{dep: tc.current},
+			}}
+			planned, err := plannedModules([]string{app}, files, map[string]string{app: "v0.10.0", dep: tc.next})
+			if tc.code != 0 {
+				var exit *ExitError
+				require.ErrorAs(t, err, &exit)
+				assert.Equal(t, tc.code, exit.Code)
+				for _, text := range tc.text {
+					assert.Contains(t, err.Error(), text)
+				}
+				if tc.invalid {
+					assert.ErrorIs(t, err, semver.ErrInvalidSemVer)
+				}
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, planned[0].Requires)
+			assert.Equal(t, tc.commit, planned[0].NeedsCommit)
+		})
+	}
+}
+
 func TestOfferedSkipsMajorWithoutSuffix(t *testing.T) {
 	t.Parallel()
 	got, err := Offered("v1.2.3", "rivaas.dev/errors")
@@ -67,18 +112,35 @@ func TestOfferedKeepsFirstMajor(t *testing.T) {
 
 func TestVersionMenuLabels(t *testing.T) {
 	t.Parallel()
-	assert.Equal(t, "Patch   v0.9.1", versionChoice{Kind: "patch", Version: "v0.9.1"}.String())
-	assert.Equal(t, "Minor   v0.10.0", versionChoice{Kind: "minor", Version: "v0.10.0"}.String())
-	assert.Equal(t, "Major   v1.0.0", versionChoice{Kind: "major", Version: "v1.0.0"}.String())
-	assert.Equal(t, "Custom", versionChoice{Kind: "custom"}.String())
+	cases := []struct {
+		choice versionChoice
+		want   string
+	}{
+		{versionChoice{Kind: "patch", Version: "v0.9.1"}, "Patch   v0.9.1"},
+		{versionChoice{Kind: "minor", Version: "v0.10.0"}, "Minor   v0.10.0"},
+		{versionChoice{Kind: "major", Version: "v1.0.0"}, "Major   v1.0.0"},
+		{versionChoice{Kind: "custom"}, "Custom"},
+	}
+	for _, tc := range cases {
+		assert.Equal(t, tc.want, tc.choice.String())
+	}
 }
 
 func TestPreviousProjectUsesDates(t *testing.T) {
 	t.Parallel()
 	tags := []string{"release-2026.9.1", "release-2026.12.2", "release-2026.12.10", "release-2026.12.10.1"}
-	assert.Equal(t, "release-2026.12.10.1", previousProject(tags, "release-2026.12.11"))
-	assert.Equal(t, "release-2026.12.10", previousProject(tags, "release-2026.12.10.1"))
-	assert.Equal(t, "release-2026.9.1", previousProject([]string{"release-2026.9.1", "release-2026.12.1"}, "release-2026.12.1"))
+	cases := []struct {
+		tags []string
+		next string
+		want string
+	}{
+		{tags, "release-2026.12.11", "release-2026.12.10.1"},
+		{tags, "release-2026.12.10.1", "release-2026.12.10"},
+		{[]string{"release-2026.9.1", "release-2026.12.1"}, "release-2026.12.1", "release-2026.9.1"},
+	}
+	for _, tc := range cases {
+		assert.Equal(t, tc.want, previousProject(tc.tags, tc.next))
+	}
 }
 
 func TestLatestStable(t *testing.T) {

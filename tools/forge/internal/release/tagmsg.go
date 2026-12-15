@@ -103,27 +103,3 @@ func rejectDash(text string) error {
 
 	return nil
 }
-
-// Preview is the text shown before the maintainer types release.
-// A module that still needs a dependency commit does not include a tag message.
-// The text does not predict go.sum bytes.
-func Preview(plan Plan, messages map[string]string) string {
-	var b strings.Builder
-	for _, mod := range plan.Modules {
-		fmt.Fprintf(&b, "%s\n", mod.Tag)
-		for path, version := range mod.Requires {
-			fmt.Fprintf(&b, "require %s %s\n", path, version)
-		}
-		if mod.NeedsCommit {
-			b.WriteString("Tag message is shown after the dependency commit.\n")
-		} else if msg := messages[mod.Dir]; msg != "" {
-			b.WriteString(msg)
-			if !strings.HasSuffix(msg, "\n") {
-				b.WriteByte('\n')
-			}
-		}
-	}
-	b.WriteString(plan.Notes)
-
-	return b.String()
-}

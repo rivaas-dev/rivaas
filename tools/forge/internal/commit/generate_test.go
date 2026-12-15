@@ -15,6 +15,8 @@
 package commit
 
 import (
+	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -111,6 +113,36 @@ func TestParseMessage(t *testing.T) {
 			assert.Equal(t, tt.want, got)
 		})
 	}
+}
+
+func TestGenerateSendsLowEffort(t *testing.T) {
+	var effort string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		var payload struct {
+			Reasoning struct {
+				Effort string `json:"effort"`
+			} `json:"reasoning"`
+		}
+		if err = json.Unmarshal(body, &payload); err != nil {
+			t.Error(err)
+			return
+		}
+		effort = payload.Reasoning.Effort
+		w.Header().Set("Content-Type", "application/json")
+		if _, err = io.WriteString(w, `{"id":"resp_test","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"{\"subject\":\"update forge commit flow\",\"body\":\"\"}"}]}]}`); err != nil {
+			t.Error(err)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	_, err := Generate(t.Context(), modelConfig(srv, ai.Config{Provider: "xai", Model: "grok-4.7", APIKey: "k"}), "prompt")
+	require.NoError(t, err)
+	assert.Equal(t, "low", effort)
 }
 
 func TestGenerate_TimeoutMessage(t *testing.T) {

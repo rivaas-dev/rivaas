@@ -161,7 +161,7 @@ func ParseModule(raw, name string, pullNumbers map[int]bool) (ModelModule, error
 	if err = checkSentences(mod.Migration); err != nil {
 		return ModelModule{}, err
 	}
-	if err := checkPullNumbers(mod, pullNumbers); err != nil {
+	if err = checkPullNumbers(mod, pullNumbers); err != nil {
 		return ModelModule{}, err
 	}
 
@@ -192,17 +192,25 @@ func ParseHighlights(raw string, pullNumbers map[int]bool) ([]string, error) {
 	if err := checkSentences(doc.Highlights); err != nil {
 		return nil, err
 	}
-	for _, match := range prRef.FindAllStringSubmatch(raw, -1) {
-		var n int
-		if _, err := fmt.Sscanf(match[1], "%d", &n); err != nil {
-			return nil, err
-		}
-		if !pullNumbers[n] {
-			return nil, fmt.Errorf("the release notes mention #%d, which is not in the module notes", n)
-		}
+	if err := CheckHighlightNumbers(doc.Highlights, pullNumbers); err != nil {
+		return nil, err
 	}
 
 	return doc.Highlights, nil
+}
+
+// CheckHighlightNumbers rejects a pull request number that is not in the allowlist.
+func CheckHighlightNumbers(highlights []string, pullNumbers map[int]bool) error {
+	for _, match := range prRef.FindAllStringSubmatch(strings.Join(highlights, "\n"), -1) {
+		var n int
+		if _, err := fmt.Sscanf(match[1], "%d", &n); err != nil {
+			return err
+		}
+		if !pullNumbers[n] {
+			return fmt.Errorf("the release notes mention #%d, which is not in the module notes", n)
+		}
+	}
+	return nil
 }
 
 func oneJSONValue(dec *json.Decoder) error {
@@ -362,9 +370,9 @@ func AssignCategory(labels []string, categories []Category, ignore []string) (st
 	return "", false
 }
 
-// Apply renders model JSON into the release body.
+// ApplyDraft fills doc from the accepted notes and returns the draft.
 // versions maps a directory name to the selected version, including the leading v.
-func Apply(notes ModelNotes, versions map[string]string, doc Document) (string, error) {
+func ApplyDraft(notes ModelNotes, versions map[string]string, doc Document) (DraftResult, error) {
 	doc.Highlights = notes.Highlights
 	doc.Migrations = map[string][]string{}
 	doc.Modules = nil
@@ -376,13 +384,12 @@ func Apply(notes ModelNotes, versions map[string]string, doc Document) (string, 
 		})
 		doc.Migrations[mod.Name] = mod.Migration
 	}
-
-	return Render(doc)
+	return Draft(doc)
 }
 
-// EmptyNotes builds notes when no module is released.
-func EmptyNotes(inventory []InventoryRow, categories []Category, repoURL, previous, project string) (string, error) {
-	return Render(Document{
+// EmptyDraft builds the empty release draft.
+func EmptyDraft(inventory []InventoryRow, categories []Category, repoURL, previous, project string) (DraftResult, error) {
+	return Draft(Document{
 		Inventory:       inventory,
 		Categories:      categories,
 		RepoURL:         repoURL,

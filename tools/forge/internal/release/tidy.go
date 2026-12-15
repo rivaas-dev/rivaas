@@ -18,6 +18,7 @@ package release
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -34,6 +35,7 @@ import (
 type ModuleFile struct {
 	Path     string
 	Dir      string
+	Go       string
 	Requires map[string]string
 	Direct   []string
 }
@@ -50,6 +52,9 @@ func ParseModule(root, dir string) (ModuleFile, error) {
 		return ModuleFile{}, err
 	}
 	mod := ModuleFile{Path: file.Module.Mod.Path, Dir: dir, Requires: map[string]string{}}
+	if file.Go != nil {
+		mod.Go = file.Go.Version
+	}
 	for _, req := range file.Require {
 		if req.Indirect {
 			continue
@@ -112,7 +117,8 @@ func setRequires(file *modfile.File, requires map[string]string) ([]byte, error)
 	return file.Format()
 }
 
-// VerifyKeeps checks planned requires and the original replace directives.
+// VerifyKeeps checks the direct require set, planned versions, unrelated
+// direct versions, and the replace set in both directions.
 func VerifyKeeps(updated, original []byte, requires map[string]string) error {
 	next, err := modfile.Parse("go.mod", updated, nil)
 	if err != nil {
@@ -122,21 +128,84 @@ func VerifyKeeps(updated, original []byte, requires map[string]string) error {
 	if err != nil {
 		return err
 	}
-	got := map[string]string{}
-	for _, req := range next.Require {
-		got[req.Mod.Path] = req.Mod.Version
+	got := directVersions(next)
+	wantDirect := directVersions(prev)
+	for path := range got {
+		if _, ok := wantDirect[path]; !ok {
+			return fmt.Errorf("require %s is not an original direct requirement", path)
+		}
+	}
+	for path := range wantDirect {
+		if _, ok := got[path]; !ok {
+			return fmt.Errorf("require %s is not direct after tidy", path)
+		}
 	}
 	for path, version := range requires {
+		gotVersion, ok := got[path]
+		if !ok {
+			return fmt.Errorf("require %s is not direct", path)
+		}
+		if gotVersion != version {
+			return fmt.Errorf("require %s is %s, want %s", path, gotVersion, version)
+		}
+	}
+	for path, version := range wantDirect {
+		if _, planned := requires[path]; planned {
+			continue
+		}
 		if got[path] != version {
 			return fmt.Errorf("require %s is %s, want %s", path, got[path], version)
 		}
 	}
-	for _, want := range prev.Replace {
-		if !sameReplace(next.Replace, want) {
-			return fmt.Errorf("replace %s is missing", want.Old.Path)
+	if !sameReplaceSet(next.Replace, prev.Replace) {
+		return fmt.Errorf("replace directives changed")
+	}
+	return nil
+}
+
+func directVersions(file *modfile.File) map[string]string {
+	got := map[string]string{}
+	for _, req := range file.Require {
+		if req.Indirect {
+			continue
+		}
+		got[req.Mod.Path] = req.Mod.Version
+	}
+	return got
+}
+
+func sameReplaceSet(got, want []*modfile.Replace) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	for _, item := range want {
+		if !sameReplace(got, item) {
+			return false
 		}
 	}
+	for _, item := range got {
+		if !sameReplace(want, item) {
+			return false
+		}
+	}
+	return true
+}
 
+func plannedDirect(data []byte, requires map[string]string) error {
+	file, err := modfile.Parse("go.mod", data, nil)
+	if err != nil {
+		return err
+	}
+	got := directVersions(file)
+	for path, want := range requires {
+		version, ok := got[path]
+		if !ok {
+			return fmt.Errorf("require %s is not direct after tidy", path)
+		}
+		if version != want {
+			return fmt.Errorf("require %s is %s, want %s", path, version, want)
+		}
+	}
 	return nil
 }
 
@@ -201,13 +270,20 @@ func TidyValidation(ctx context.Context, moduleDir string, requires map[string]s
 		}
 	}()
 	dest := filepath.Join(parent, filepath.Base(moduleDir))
-
-	return runTidy(ctx, dest, []string{"GOWORK=off", "GOPROXY=https://proxy.golang.org", "GOSUMDB=sum.golang.org", "GOMODCACHE=" + cache})
+	if err = runTidy(ctx, dest, []string{"GOWORK=off", "GOPROXY=https://proxy.golang.org", "GOSUMDB=sum.golang.org", "GOMODCACHE=" + cache}); err != nil {
+		return err
+	}
+	updated, err := os.ReadFile(filepath.Join(dest, "go.mod")) //nolint:gosec // G304: validation copy
+	if err != nil {
+		return err
+	}
+	return plannedDirect(updated, requires)
 }
 
 // InPlaceResult is the module after the real tidy.
 type InPlaceResult struct {
 	Paths       []string
+	Changes     []git.Change
 	OriginalMod []byte
 	OriginalSum []byte
 	SumExisted  bool
@@ -225,18 +301,23 @@ func TidyInPlace(ctx context.Context, repo *git.Repository, moduleDir string, re
 	var result InPlaceResult
 	result.OriginalMod = original
 	sum, sumErr := os.ReadFile(sumPath) //nolint:gosec // G304: module go.sum
-	if sumErr == nil {
+	switch {
+	case sumErr == nil:
 		result.SumExisted = true
 		result.OriginalSum = sum
+	case errors.Is(sumErr, os.ErrNotExist):
+		result.SumExisted = false
+	default:
+		return InPlaceResult{}, sumErr
 	}
 	next, err := RewriteInPlace(original, requires)
 	if err != nil {
 		return InPlaceResult{}, err
 	}
 	if err = os.WriteFile(modPath, next, 0o600); err != nil {
-		return InPlaceResult{}, err
+		return InPlaceResult{}, afterRestore(err, Restore(modPath, original, sumPath, sum, result.SumExisted))
 	}
-	if err = runTidy(ctx, filepath.Dir(modPath), nil); err != nil {
+	if err = runTidy(ctx, filepath.Dir(modPath), []string{"GOWORK=off"}); err != nil {
 		return InPlaceResult{}, afterRestore(err, Restore(modPath, original, sumPath, sum, result.SumExisted))
 	}
 	updated, err := os.ReadFile(modPath) //nolint:gosec // G304: module go.mod
@@ -258,6 +339,7 @@ func TidyInPlace(ctx context.Context, repo *git.Repository, moduleDir string, re
 		return InPlaceResult{}, afterRestore(err, Restore(modPath, original, sumPath, sum, result.SumExisted))
 	}
 	result.Paths = paths
+	result.Changes = changes
 
 	return result, nil
 }
@@ -277,7 +359,9 @@ func moduleCommitPaths(root, dir string, originalMod, originalSum []byte, sumExi
 	switch {
 	case sumErr == nil && (!sumExisted || !bytes.Equal(sum, originalSum)):
 		paths = append(paths, filepath.Join(dir, "go.sum"))
-	case sumErr != nil && !os.IsNotExist(sumErr):
+	case errors.Is(sumErr, os.ErrNotExist) && sumExisted:
+		paths = append(paths, filepath.Join(dir, "go.sum"))
+	case sumErr != nil && !errors.Is(sumErr, os.ErrNotExist):
 		return nil, sumErr
 	}
 	for _, path := range paths {

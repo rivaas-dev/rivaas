@@ -215,6 +215,158 @@ func TestTwoModules(t *testing.T) { //nolint:paralleltest // uses t.Setenv via n
 	assert.Contains(t, log, "app: add the validation field path")
 }
 
+func TestAcceptEditorAndCancel(t *testing.T) {
+	t.Parallel()
+	sentinel := errors.New("editor failed")
+	confirmCalled := false
+	ui := commit.UI{
+		Edit: func(*nabat.Context, string, string) (string, error) { return "", sentinel },
+		Confirm: func(*nabat.Context, string) (bool, error) {
+			confirmCalled = true
+			return true, nil
+		},
+	}
+	_, _, err := acceptOn(t, context.Background(), ui, func(context.Context, string) (commit.Message, error) {
+		return commit.Message{}, errors.New("model down")
+	})
+	require.ErrorIs(t, err, sentinel)
+	assert.False(t, confirmCalled)
+
+	edits := 0
+	ui.Edit = func(*nabat.Context, string, string) (string, error) {
+		edits++
+		if edits == 1 {
+			return "nope", nil
+		}
+		return "", sentinel
+	}
+	_, _, err = acceptOn(t, context.Background(), ui, fixedMessage())
+	require.ErrorIs(t, err, sentinel)
+	assert.Equal(t, 2, edits)
+	assert.False(t, confirmCalled)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	edits = 0
+	ui.Edit = func(*nabat.Context, string, string) (string, error) {
+		edits++
+		cancel()
+		return "nope", nil
+	}
+	_, _, err = acceptOn(t, ctx, ui, fixedMessage())
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Equal(t, 1, edits)
+
+	edits = 0
+	ui.Edit = func(*nabat.Context, string, string) (string, error) {
+		edits++
+		return "nope", nil
+	}
+	text, ok, err := acceptOn(t, context.Background(), ui, fixedMessage())
+	require.NoError(t, err)
+	assert.False(t, ok)
+	assert.Empty(t, text)
+	assert.Equal(t, 2, edits)
+
+	ctx, cancel = context.WithCancel(context.Background())
+	edits = 0
+	ui.Edit = func(*nabat.Context, string, string) (string, error) {
+		edits++
+		if edits == 2 {
+			cancel()
+		}
+		return "nope", nil
+	}
+	_, _, err = acceptOn(t, ctx, ui, fixedMessage())
+	require.ErrorIs(t, err, context.Canceled)
+	assert.NotEqual(t, "", err)
+
+	ui.Edit = func(*nabat.Context, string, string) (string, error) {
+		return "  app: update dependencies\n", nil
+	}
+	ui.Confirm = func(*nabat.Context, string) (bool, error) { return true, nil }
+	text, ok, err = acceptOn(t, context.Background(), ui, fixedMessage())
+	require.NoError(t, err)
+	assert.True(t, ok)
+	assert.Equal(t, "app: update dependencies", text)
+
+	ui.Confirm = func(*nabat.Context, string) (bool, error) { return false, nil }
+	text, ok, err = acceptOn(t, context.Background(), ui, fixedMessage())
+	require.NoError(t, err)
+	assert.False(t, ok)
+	assert.Empty(t, text)
+
+	ui.Confirm = func(*nabat.Context, string) (bool, error) { return false, sentinel }
+	_, _, err = acceptOn(t, context.Background(), ui, fixedMessage())
+	require.ErrorIs(t, err, sentinel)
+
+	ctx, cancel = context.WithCancel(context.Background())
+	ui.Confirm = func(*nabat.Context, string) (bool, error) {
+		cancel()
+		return false, nil
+	}
+	text, ok, err = acceptOn(t, ctx, ui, fixedMessage())
+	require.ErrorIs(t, err, context.Canceled)
+	assert.False(t, ok)
+	assert.Empty(t, text)
+
+	canceled, stop := context.WithCancel(context.Background())
+	stop()
+	edits = 0
+	ui.Edit = func(*nabat.Context, string, string) (string, error) {
+		edits++
+		return "app: update dependencies", nil
+	}
+	_, _, err = acceptOn(t, canceled, ui, fixedMessage())
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Zero(t, edits)
+
+	deadline, stopDeadline := context.WithTimeout(context.Background(), 0)
+	defer stopDeadline()
+	<-deadline.Done()
+	_, _, err = acceptOn(t, deadline, ui, fixedMessage())
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Zero(t, edits)
+}
+
+func TestAcceptReachesEditorAfterDraftFailure(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		gen  commit.Generator
+	}{
+		{"model error", func(context.Context, string) (commit.Message, error) {
+			return commit.Message{}, errors.New("model down")
+		}},
+		{"invalid subject", func(context.Context, string) (commit.Message, error) {
+			return commit.Message{Subject: "Subject"}, nil
+		}},
+		{"generator deadline", func(context.Context, string) (commit.Message, error) {
+			return commit.Message{}, context.DeadlineExceeded
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			edited := false
+			ui := commit.UI{Edit: func(*nabat.Context, string, string) (string, error) {
+				edited = true
+				return "", errors.New("stop")
+			}}
+			_, _, err := acceptOn(t, context.Background(), ui, tc.gen)
+			require.Error(t, err)
+			assert.True(t, edited)
+		})
+	}
+}
+
+func acceptOn(t *testing.T, ctx context.Context, ui commit.UI, gen commit.Generator) (string, bool, error) {
+	t.Helper()
+	streams, _, _, _ := nabattest.NewIO()
+	app := nabat.MustNew("forge", nabat.WithIO(streams))
+	c := nabattest.Context(t, app, nabattest.WithContext(ctx))
+	return commit.Accept(c, ui, "app", "prompt", gen, 1)
+}
+
 func fixedMessage() commit.Generator {
 	return func(context.Context, string) (commit.Message, error) {
 		return commit.Message{Subject: "add the field path"}, nil

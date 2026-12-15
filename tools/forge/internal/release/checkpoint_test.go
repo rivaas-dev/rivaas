@@ -64,7 +64,6 @@ func TestSaveRoundTrip(t *testing.T) {
 }
 
 func TestReportStops(t *testing.T) {
-	t.Parallel()
 	_, out, errOut, err := runReport(t, &fakeGit{}, Checkpoint{
 		Plan: Plan{ProjectTag: "release-2026.12.10", Modules: []PlanModule{{Dir: "app", Version: "v0.22.0", Tag: "app/v0.22.0", Step: StepApproved}}},
 	})
@@ -76,7 +75,6 @@ func TestReportStops(t *testing.T) {
 }
 
 func TestReportTagMismatch(t *testing.T) {
-	t.Parallel()
 	_, out, _, err := runReport(t, &fakeGit{peel: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}, Checkpoint{
 		Plan: Plan{Modules: []PlanModule{{
 			Dir: "errors", Version: "v0.8.0", Tag: "errors/v0.8.0", Step: StepTagged,
@@ -88,7 +86,6 @@ func TestReportTagMismatch(t *testing.T) {
 }
 
 func TestReportUncertainPush(t *testing.T) {
-	t.Parallel()
 	sha := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	_, out, _, err := runReport(t, &fakeGit{peel: sha, head: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", remote: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", pushed: sha}, Checkpoint{
 		Plan: Plan{
@@ -105,7 +102,6 @@ func TestReportUncertainPush(t *testing.T) {
 }
 
 func TestReportDoesNotInvokeGitWrite(t *testing.T) {
-	t.Parallel()
 	fake := &fakeGit{t: t}
 	_, _, _, err := runReport(t, fake, Checkpoint{Plan: Plan{ProjectTag: "release-2026.12.10"}})
 	require.Error(t, err)

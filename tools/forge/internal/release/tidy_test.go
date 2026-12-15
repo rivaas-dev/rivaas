@@ -103,6 +103,136 @@ func TestDeclineRestores(t *testing.T) {
 	assert.ErrorIs(t, err, os.ErrNotExist)
 }
 
+func TestVerifyKeepsAndCommitPaths(t *testing.T) {
+	t.Parallel()
+	original := []byte("module example.com/app\n\ngo 1.27.0\n\nrequire (\n\texample.com/errors v0.1.0\n\texample.com/keep v0.1.0\n)\n\nreplace example.com/errors => ../errors\n")
+	requires := map[string]string{"example.com/errors": "v0.2.0"}
+	keeps := []struct {
+		name    string
+		updated string
+		ok      bool
+	}{
+		{"planned version", "module example.com/app\n\ngo 1.27.0\n\nrequire (\n\texample.com/errors v0.2.0\n\texample.com/keep v0.1.0\n)\n\nreplace example.com/errors => ../errors\n", true},
+		{"indirect extra", "module example.com/app\n\ngo 1.27.0\n\nrequire (\n\texample.com/errors v0.2.0\n\texample.com/keep v0.1.0\n\texample.com/extra v1.0.0 // indirect\n)\n\nreplace example.com/errors => ../errors\n", true},
+		{"extra direct", "module example.com/app\n\ngo 1.27.0\n\nrequire (\n\texample.com/errors v0.2.0\n\texample.com/keep v0.1.0\n\texample.com/extra v1.0.0\n)\n\nreplace example.com/errors => ../errors\n", false},
+		{"changed unrelated", "module example.com/app\n\ngo 1.27.0\n\nrequire (\n\texample.com/errors v0.2.0\n\texample.com/keep v0.2.0\n)\n\nreplace example.com/errors => ../errors\n", false},
+		{"became indirect", "module example.com/app\n\ngo 1.27.0\n\nrequire (\n\texample.com/errors v0.2.0 // indirect\n\texample.com/keep v0.1.0\n)\n\nreplace example.com/errors => ../errors\n", false},
+		{"missing replace", "module example.com/app\n\ngo 1.27.0\n\nrequire (\n\texample.com/errors v0.2.0\n\texample.com/keep v0.1.0\n)\n", false},
+		{"added replace", "module example.com/app\n\ngo 1.27.0\n\nrequire (\n\texample.com/errors v0.2.0\n\texample.com/keep v0.1.0\n)\n\nreplace example.com/errors => ../errors\n\nreplace example.com/keep => ../keep\n", false},
+	}
+	for _, tc := range keeps {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			err := VerifyKeeps([]byte(tc.updated), original, requires)
+			if tc.ok {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+		})
+	}
+	require.Error(t, plannedDirect([]byte("module example.com/app\n\ngo 1.27.0\n\nrequire example.com/errors v0.1.0\n"), requires))
+
+	mod := []byte("module example.com/app\n")
+	paths := []struct {
+		name        string
+		sum         string
+		missing     bool
+		originalMod []byte
+		originalSum []byte
+		existed     bool
+		want        []string
+	}{
+		{name: "deleted sum", missing: true, originalMod: mod, originalSum: []byte("sum\n"), existed: true, want: []string{filepath.Join("app", "go.sum")}},
+		{name: "new sum", sum: "new\n", originalMod: mod, want: []string{filepath.Join("app", "go.sum")}},
+		{name: "unchanged sum", sum: "sum\n", originalMod: mod, originalSum: []byte("sum\n"), existed: true},
+		{name: "changed module and sum", sum: "other\n", originalMod: []byte("original\n"), originalSum: []byte("sum\n"), existed: true, want: []string{filepath.Join("app", "go.mod"), filepath.Join("app", "go.sum")}},
+	}
+	for _, tc := range paths {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			root := t.TempDir()
+			writeFile(t, filepath.Join(root, "app", "go.mod"), string(mod))
+			if !tc.missing {
+				writeFile(t, filepath.Join(root, "app", "go.sum"), tc.sum)
+			}
+			got, err := moduleCommitPaths(root, "app", tc.originalMod, tc.originalSum, tc.existed)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestUnreadableSumDoesNotWriteModule(t *testing.T) {
+	t.Parallel()
+	root := gitRepo(t)
+	original := "module example.com/app\n\ngo 1.27.3\n"
+	writeFile(t, filepath.Join(root, "app", "go.mod"), original)
+	writeFile(t, filepath.Join(root, "app", "go.sum"), "h1:abc\n")
+	gitAdd(t, root, "add", ".")
+	gitAdd(t, root, "commit", "-m", "module")
+	sumPath := filepath.Join(root, "app", "go.sum")
+	require.NoError(t, os.Chmod(sumPath, 0))
+	t.Cleanup(func() {
+		if err := os.Chmod(sumPath, 0o600); err != nil {
+			t.Errorf("restore go.sum mode: %v", err)
+		}
+	})
+	repo, err := git.Open(context.Background(), root)
+	require.NoError(t, err)
+	_, err = TidyInPlace(context.Background(), repo, "app", map[string]string{"example.com/errors": "v0.2.0"})
+	require.Error(t, err)
+	got, err := os.ReadFile(filepath.Join(root, "app", "go.mod"))
+	require.NoError(t, err)
+	assert.Equal(t, original, string(got))
+}
+
+func TestEmptySumIsPreserved(t *testing.T) {
+	root := gitRepo(t)
+	original := "module example.com/app\n\ngo 1.27.3\n\nrequire example.com/missing v0.1.0\n"
+	writeFile(t, filepath.Join(root, "app", "go.mod"), original)
+	writeFile(t, filepath.Join(root, "app", "go.sum"), "")
+	gitAdd(t, root, "add", ".")
+	gitAdd(t, root, "commit", "-m", "module")
+	t.Setenv("GOPROXY", "off")
+	repo, err := git.Open(context.Background(), root)
+	require.NoError(t, err)
+	_, err = TidyInPlace(context.Background(), repo, "app", map[string]string{"example.com/missing": "v0.2.0"})
+	require.Error(t, err)
+	got, err := os.ReadFile(filepath.Join(root, "app", "go.mod"))
+	require.NoError(t, err)
+	assert.Equal(t, original, string(got))
+	sum, err := os.ReadFile(filepath.Join(root, "app", "go.sum"))
+	require.NoError(t, err)
+	assert.Empty(t, sum)
+}
+
+func TestWriteFileFailureRestores(t *testing.T) {
+	t.Parallel()
+	root := gitRepo(t)
+	original := []byte("module example.com/app\n\ngo 1.27.3\n")
+	modPath := filepath.Join(root, "app", "go.mod")
+	writeFile(t, modPath, string(original))
+	gitAdd(t, root, "add", ".")
+	gitAdd(t, root, "commit", "-m", "module")
+	require.NoError(t, os.Chmod(modPath, 0o400))
+	t.Cleanup(func() {
+		if err := os.Chmod(modPath, 0o600); err != nil {
+			t.Errorf("restore go.mod mode: %v", err)
+		}
+	})
+	repo, err := git.Open(context.Background(), root)
+	require.NoError(t, err)
+	_, err = TidyInPlace(context.Background(), repo, "app", map[string]string{"example.com/errors": "v0.2.0"})
+	require.Error(t, err)
+	group, ok := err.(interface{ Unwrap() []error })
+	require.True(t, ok)
+	assert.Len(t, group.Unwrap(), 2)
+	got, readErr := os.ReadFile(modPath)
+	require.NoError(t, readErr)
+	assert.Equal(t, original, got)
+}
+
 func TestDirtyStopsBeforeFetch(t *testing.T) {
 	t.Parallel()
 	root := gitRepo(t)
@@ -139,6 +269,8 @@ func gitAdd(t *testing.T, dir string, args ...string) {
 	cmd := exec.Command("git", args...)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(),
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL=/dev/null",
 		"GIT_AUTHOR_NAME=Forge",
 		"GIT_AUTHOR_EMAIL=forge@example.com",
 		"GIT_COMMITTER_NAME=Forge",

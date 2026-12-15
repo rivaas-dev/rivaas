@@ -1,0 +1,223 @@
+// Copyright 2026 The Rivaas Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package release
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"nabat.dev/nabat"
+	"nabat.dev/nabat/nabattest"
+
+	"rivaas.dev/tools/forge/internal/ai"
+	"rivaas.dev/tools/forge/internal/git"
+	"rivaas.dev/tools/forge/internal/github"
+	"rivaas.dev/tools/forge/internal/releasenotes"
+)
+
+func TestReleaseNotesEmptySkipsProgress(t *testing.T) {
+	t.Parallel()
+	drafted, numbers, err := releaseNotes(nil, ai.Config{}, nil, nil, nil, nil, nil, nil, nil, nil, releasenotes.Document{ProjectTag: "release-2026.12.10"})
+	require.NoError(t, err)
+	assert.Nil(t, numbers)
+	assert.Contains(t, drafted.Markdown, "No module changes in this release.")
+}
+
+func TestDraftReleaseCountsAndHighlightFailure(t *testing.T) {
+	root := gitRepo(t)
+	repo, err := git.Open(context.Background(), root)
+	require.NoError(t, err)
+	modules := []PlanModule{
+		{Path: "rivaas.dev/binding", Dir: "binding", Version: "v0.9.1"},
+		{Path: "rivaas.dev/router", Dir: "router", Version: "v0.16.0"},
+		{Path: "rivaas.dev/validation", Dir: "validation", Version: "v0.7.2"},
+		{Path: "rivaas.dev/app", Dir: "app", Version: "v0.13.0"},
+	}
+	var gathers, notes int
+	var pullID, genID string
+	var genHasDeadline bool
+	pulls := scriptedPulls{fn: func(ctx context.Context, _ string) ([]github.Pull, error) {
+		gathers++
+		pullID = fmt.Sprintf("%p", ctx)
+		return []github.Pull{{Number: 12, Title: "add a sentinel", Author: "ada", URL: "https://github.com/rivaas-dev/rivaas/pull/12", Association: "FIRST_TIME_CONTRIBUTOR", Labels: []string{"feature"}}}, nil
+	}}
+	gen := func(ctx context.Context, _ ai.Config, prompt string) (string, error) {
+		notes++
+		genID = fmt.Sprintf("%p", ctx)
+		_, genHasDeadline = ctx.Deadline()
+		if strings.Contains(prompt, "RIVAAS_TASK=release-highlights") {
+			return "", errors.New("highlights failed")
+		}
+		name := "binding"
+		for _, mod := range modules {
+			if strings.Contains(prompt, "\n"+mod.Dir+" previous=") {
+				name = mod.Dir
+			}
+		}
+		return moduleJSON(name), nil
+	}
+	streams, _, _, errOut := nabattest.NewIO()
+	app := nabat.MustNew("forge", nabat.WithIO(streams))
+	c := nabattest.Context(t, app)
+	one := map[string][]string{"rivaas.dev/binding": {"0123456789abcdef0123456789abcdef01234567"}}
+	_, _, err = draftRelease(c, ai.Config{}, repo, modules[:1], nil, one, nil, nil, noteCats(), nil, releasenotes.Document{}, pulls, gen)
+	require.Error(t, err)
+	assert.Equal(t, 1, gathers)
+	assert.Equal(t, 2, notes)
+	assert.NotContains(t, errOut.String(), "Generated release note drafts")
+	assert.Contains(t, errOut.String(), "1 module")
+	assert.NotContains(t, errOut.String(), "\r")
+	require.NotEmpty(t, pullID)
+	require.NotEmpty(t, genID)
+	assert.True(t, genHasDeadline)
+	assert.NotEqual(t, pullID, genID)
+
+	gathers, notes = 0, 0
+	pulls.fn = func(ctx context.Context, _ string) ([]github.Pull, error) {
+		gathers++
+		return []github.Pull{{Number: 12, Title: "add a sentinel", Author: "ada", URL: "https://github.com/rivaas-dev/rivaas/pull/12", Association: "FIRST_TIME_CONTRIBUTOR", Labels: []string{"feature"}}}, nil
+	}
+	gen = func(_ context.Context, _ ai.Config, prompt string) (string, error) {
+		notes++
+		if strings.Contains(prompt, "RIVAAS_TASK=release-highlights") {
+			return `{"highlights":["Routes can set a timeout."]}`, nil
+		}
+		name := "binding"
+		for _, mod := range modules {
+			if strings.Contains(prompt, "\n"+mod.Dir+" previous=") {
+				name = mod.Dir
+			}
+		}
+		return moduleJSON(name), nil
+	}
+	streams, _, _, errOut = nabattest.NewIO()
+	app = nabat.MustNew("forge", nabat.WithIO(streams))
+	c = nabattest.Context(t, app)
+	shas := map[string][]string{}
+	for _, mod := range modules {
+		shas[mod.Path] = []string{"0123456789abcdef0123456789abcdef01234567"}
+	}
+	drafted, _, err := draftRelease(c, ai.Config{}, repo, modules, nil, shas, nil, nil, noteCats(), nil, releasenotes.Document{}, pulls, gen)
+	require.NoError(t, err)
+	assert.Equal(t, 4, gathers)
+	assert.Equal(t, 5, notes)
+	assert.Contains(t, errOut.String(), "Generated release note drafts")
+	assert.NotEmpty(t, drafted.Markdown)
+	assert.NotContains(t, drafted.Markdown, "edit ")
+}
+
+func TestRequestNotesClassifiesDeadline(t *testing.T) {
+	t.Parallel()
+	secret := "AKIAIOSFODNN7EXAMPLE"
+	var seen string
+	_, err := requestNotes(context.Background(), ai.Config{}, secret, func(_ context.Context, _ ai.Config, prompt string) (string, error) {
+		seen = prompt
+		return "ok", nil
+	})
+	require.NoError(t, err)
+	assert.NotContains(t, seen, secret)
+	assert.Contains(t, seen, "[redacted]")
+
+	providerDown := errors.New("provider down")
+	parent, cancel := context.WithCancel(context.Background())
+	_, err = requestNotes(parent, ai.Config{}, "prompt", func(ctx context.Context, _ ai.Config, _ string) (string, error) {
+		cancel()
+		<-ctx.Done()
+		return "", providerDown
+	})
+	require.Error(t, err)
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.ErrorIs(t, err, providerDown)
+	assert.NotContains(t, err.Error(), "timed out")
+
+	provider := fmt.Errorf("provider: %w", context.DeadlineExceeded)
+	_, err = requestNotes(context.Background(), ai.Config{}, "prompt", func(context.Context, ai.Config, string) (string, error) {
+		return "", provider
+	})
+	require.ErrorIs(t, err, provider)
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+	wrapped := noteFailure(context.Background(), err, "the release notes request for app timed out after 1s", "release notes for app")
+	assert.NotContains(t, wrapped.Error(), "timed out")
+	assert.ErrorIs(t, wrapped, provider)
+
+	expired, stop := context.WithTimeout(context.Background(), time.Nanosecond)
+	defer stop()
+	time.Sleep(time.Millisecond)
+	_, err = requestNotes(expired, ai.Config{}, "prompt", func(context.Context, ai.Config, string) (string, error) {
+		return "", expired.Err()
+	})
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	parentWrapped := noteFailure(expired, err, "the release notes request for app timed out after 1s", "release notes for app")
+	assert.NotContains(t, parentWrapped.Error(), "timed out")
+	assert.ErrorIs(t, parentWrapped, context.DeadlineExceeded)
+
+	var remain time.Duration
+	_, err = requestNotes(context.Background(), ai.Config{}, "prompt", func(ctx context.Context, _ ai.Config, _ string) (string, error) {
+		deadline, ok := ctx.Deadline()
+		require.True(t, ok)
+		remain = time.Until(deadline)
+		return "ok", nil
+	})
+	require.NoError(t, err)
+	assert.InDelta(t, ai.Timeout.Seconds(), remain.Seconds(), 1)
+
+	child, childCancel := context.WithTimeout(context.Background(), time.Nanosecond)
+	defer childCancel()
+	time.Sleep(time.Millisecond)
+	classified := classifyRequest(context.Background(), child, context.DeadlineExceeded)
+	var timed aiTimeout
+	require.ErrorAs(t, classified, &timed)
+	assert.ErrorIs(t, classified, context.DeadlineExceeded)
+	sentence := noteFailure(context.Background(), classified, "the release notes request for app timed out after 3m0s", "release notes for app")
+	assert.Contains(t, sentence.Error(), "timed out after")
+	assert.ErrorIs(t, sentence, context.DeadlineExceeded)
+}
+
+func TestHighlightNumberFailsBothPasses(t *testing.T) {
+	t.Parallel()
+	raw := `{"highlights":["See #9."],"modules":[]}`
+	edits := 0
+	_, err := AcceptNotes(raw, nil, map[string]map[int]bool{"app": {12: true}}, func(seed string) (string, error) {
+		edits++
+		return seed, nil
+	})
+	var exit *ExitError
+	require.ErrorAs(t, err, &exit)
+	assert.Equal(t, 3, exit.Code)
+	assert.Equal(t, 1, edits)
+	assert.ErrorIs(t, err, errNotesRejected)
+}
+
+type scriptedPulls struct {
+	fn func(context.Context, string) ([]github.Pull, error)
+}
+
+func (s scriptedPulls) Pulls(ctx context.Context, sha string) ([]github.Pull, error) {
+	return s.fn(ctx, sha)
+}
+
+func noteCats() []releasenotes.Category {
+	return []releasenotes.Category{{Title: "New Features", Labels: []string{"feature"}}}
+}
+
+func moduleJSON(name string) string {
+	return fmt.Sprintf(`{"name":%q,"changes":{"breaking":[],"features":[],"enhancements":[],"fixed":[],"documentation":[],"dependencies":[]},"migration":[]}`, name)
+}

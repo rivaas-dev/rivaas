@@ -24,6 +24,26 @@ import (
 
 var pseudoVersion = regexp.MustCompile(`^[0-9]{14}-`)
 
+// requireDirection rejects a planned require that moves to an older version.
+// Equal strings are not a change. The stored strings keep their original spelling.
+func requireDirection(current, next string) error {
+	if current == next {
+		return nil
+	}
+	got, err := semver.StrictNewVersion(strings.TrimPrefix(current, "v"))
+	if err != nil {
+		return fmt.Errorf("invalid require %s: %w", current, err)
+	}
+	want, err := semver.StrictNewVersion(strings.TrimPrefix(next, "v"))
+	if err != nil {
+		return fmt.Errorf("invalid require %s: %w", next, err)
+	}
+	if want.LessThan(got) {
+		return fmt.Errorf("require would move from %s to %s", current, next)
+	}
+	return nil
+}
+
 // Candidates returns the patch, minor, and major versions after latest.
 // latest is empty for a first release. Versions include the leading v.
 func Candidates(latest string) (string, string, string, error) {

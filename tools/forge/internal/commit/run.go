@@ -16,6 +16,7 @@ package commit
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -68,7 +69,7 @@ type Generator func(ctx context.Context, prompt string) (Message, error)
 
 // UI picks modules, edits the message, and confirms the commit.
 // The zero value uses Nabat. A selection error cancels.
-// An editor error skips that module.
+// An editor error is returned. A second invalid edit skips the module.
 type UI struct {
 	Select  func(c *nabat.Context, names []string) ([]string, error)
 	Edit    func(c *nabat.Context, prompt, seed string) (string, error)
@@ -194,6 +195,9 @@ func commitOne(job moduleCommit) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	if err = c.Context().Err(); err != nil {
+		return false, err
+	}
 	if !ok {
 		return false, nil
 	}
@@ -226,32 +230,45 @@ func listChanges(changes []git.Change) (labels, files []string) {
 	return labels, files
 }
 
-// Accept drafts, edits, and confirms one commit message.
-// ok is false when the editor is skipped or the commit is declined.
+// Accept drafts one commit message, then lets the user edit and confirm it.
+// False means skipped or declined. An error is neither.
 func Accept(c *nabat.Context, ui UI, scope, prompt string, gen Generator, files int) (string, bool, error) {
 	ui = fillUI(ui)
 	seed := scope + ": "
 	var msg Message
-	genErr := c.Spinner(func(sp *nabat.Spinner) error {
-		var draftErr error
-		msg, draftErr = gen(c.Context(), prompt)
-		if draftErr != nil {
-			return draftErr
+	var draftErr error
+	displayErr := c.Spinner(func(ctx context.Context, _ *nabat.Spinner) error {
+		msg, draftErr = gen(ctx, prompt)
+		return draftErr
+	}, nabat.WithTitle("Drafting commit message"),
+		nabat.WithSuccessMessage("Drafted commit message"))
+	if err := c.Context().Err(); err != nil {
+		if displayErr != nil && errors.Is(displayErr, err) {
+			return "", false, displayErr
 		}
-		// The finished line stays on screen, so it should not still say "Drafting".
-		sp.SetText("Drafted commit message")
-
-		return nil
-	}, nabat.WithTitle("Drafting commit message"))
-	if genErr != nil {
+		return "", false, err
+	}
+	if displayErr != nil && (draftErr == nil || !errors.Is(displayErr, draftErr)) {
+		return "", false, displayErr
+	}
+	if draftErr != nil {
 		c.Error("Could not write a commit message.")
-		c.Error(genErr.Error())
-	} else if draftErr := ValidateDraft(msg, files); draftErr != nil {
-		c.Error("invalid commit message", "reason", draftErr.Error())
+		c.Error(draftErr.Error())
+	} else if err := ValidateDraft(msg, files); err != nil {
+		c.Error("invalid commit message", "reason", err.Error())
 	} else {
 		seed = Render(scope, msg)
 	}
-	text, ok := editMessage(c, ui, scope, seed, files)
+	if err := c.Context().Err(); err != nil {
+		return "", false, err
+	}
+	text, ok, err := editMessage(c, ui, scope, seed, files)
+	if err != nil {
+		return "", false, err
+	}
+	if err = c.Context().Err(); err != nil {
+		return "", false, err
+	}
 	if !ok {
 		return "", false, nil
 	}
@@ -259,33 +276,40 @@ func Accept(c *nabat.Context, ui UI, scope, prompt string, gen Generator, files 
 	if err != nil {
 		return "", false, err
 	}
+	if err = c.Context().Err(); err != nil {
+		return "", false, err
+	}
 	if !accept {
 		return "", false, nil
 	}
-
 	return text, true, nil
 }
 
-// editMessage returns the edited message. An editor or validation failure
-// skips the module.
-func editMessage(c *nabat.Context, ui UI, scope, seed string, files int) (string, bool) {
+// editMessage asks for the message and allows one correction.
+// A second invalid edit skips the module unless the command was canceled.
+func editMessage(c *nabat.Context, ui UI, scope, seed string, files int) (string, bool, error) {
 	text, err := ui.Edit(c, "Edit commit message", seed)
 	if err != nil {
-		return "", false
+		return "", false, err
 	}
 	if err = ValidateEdited(scope, text, files); err != nil {
 		c.Error("invalid commit message", "reason", err.Error())
+		if err = c.Context().Err(); err != nil {
+			return "", false, err
+		}
 		text, err = ui.Edit(c, "Edit commit message", text)
 		if err != nil {
-			return "", false
+			return "", false, err
 		}
 		if err = ValidateEdited(scope, text, files); err != nil {
 			c.Error("skipping module", "module", scope, "reason", err.Error())
-			return "", false
+			if err = c.Context().Err(); err != nil {
+				return "", false, err
+			}
+			return "", false, nil
 		}
 	}
-
-	return strings.TrimSpace(text), true
+	return strings.TrimSpace(text), true, nil
 }
 
 func chooseModules(c *nabat.Context, ui UI, summaries []discover.Summary) ([]discover.Summary, error) {

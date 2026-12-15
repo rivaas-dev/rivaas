@@ -75,7 +75,7 @@ func Render(doc Document) (string, error) {
 	values := map[string]string{
 		"highlights":       renderHighlights(doc),
 		"module_versions":  renderInventory(doc),
-		"module_changes":   renderModuleChanges(doc),
+		"module_changes":   renderModules(doc, false),
 		"migration":        renderMigration(doc),
 		"whats_changed":    renderWhatsChanged(doc),
 		"new_contributors": strings.Join(doc.NewContributors, "\n"),
@@ -174,7 +174,7 @@ func changesCell(repo string, row InventoryRow) string {
 	}
 }
 
-func renderModuleChanges(doc Document) string {
+func renderModules(doc Document, preview bool) string {
 	if doc.EmptyRelease {
 		return "No modules were released.\n"
 	}
@@ -201,6 +201,15 @@ func renderModuleChanges(doc Document) string {
 		}
 		if !wrote {
 			b.WriteString("\nNo notable changes.\n")
+		}
+		if preview {
+			steps := doc.Migrations[mod.Dir]
+			if len(steps) > 0 {
+				b.WriteString("\nMigration\n")
+				for _, step := range steps {
+					fmt.Fprintf(&b, "%s\n", step)
+				}
+			}
 		}
 	}
 
@@ -297,4 +306,45 @@ func renderChangelog(doc Document) string {
 	}
 
 	return fmt.Sprintf("**Full Changelog**: %s/commits/%s\n", doc.RepoURL, doc.ProjectTag)
+}
+
+// Section is one reviewable piece of the release notes.
+type Section struct {
+	Title    string
+	Markdown string
+}
+
+// DraftResult is the accepted release body and the review sections.
+type DraftResult struct {
+	Markdown string
+	Sections []Section
+	Breaking []string
+}
+
+// Draft renders doc and the review sections. The published Markdown uses the
+// GitHub migration alert. The Module Changes section adds plain migration lines.
+func Draft(doc Document) (DraftResult, error) {
+	markdown, err := Render(doc)
+	if err != nil {
+		return DraftResult{}, err
+	}
+	sections := []Section{
+		{Title: "Highlights", Markdown: "## Highlights\n\n" + renderHighlights(doc)},
+		{Title: "Module Versions", Markdown: "## Module Versions\n\n" + renderInventory(doc)},
+		{Title: "Module Changes", Markdown: "## Module Changes\n\n" + renderModules(doc, true)},
+		{Title: "Migration Guide", Markdown: "## Migration Guide\n\n" + renderMigration(doc)},
+		{Title: "What's Changed", Markdown: "## What's Changed\n\n" + renderWhatsChanged(doc)},
+		{Title: "Full Changelog", Markdown: "## Full Changelog\n\n" + renderChangelog(doc)},
+	}
+	return DraftResult{Markdown: markdown, Sections: sections, Breaking: breakingLines(doc)}, nil
+}
+
+func breakingLines(doc Document) []string {
+	var lines []string
+	for _, mod := range doc.Modules {
+		for _, item := range mod.Changes["breaking"] {
+			lines = append(lines, "Breaking change  "+mod.Dir+" "+item)
+		}
+	}
+	return lines
 }

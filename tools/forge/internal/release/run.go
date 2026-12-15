@@ -16,9 +16,6 @@ package release
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -26,6 +23,7 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/mod/modfile"
 	"nabat.dev/nabat"
 
 	"rivaas.dev/tools/forge/internal/ai"
@@ -38,19 +36,30 @@ import (
 
 const repoURL = "https://github.com/rivaas-dev/rivaas"
 
+type reviewData struct {
+	Plan           Plan
+	Files          map[string]ModuleFile
+	Previous       map[string]string
+	Messages       map[string]string
+	ProjectMessage string
+	Bump           map[string]string
+	Sections       []releasenotes.Section
+	Warnings       []string
+	Info           []string
+}
+
 // Run publishes one release. A checkpoint from an earlier run is reported and not resumed.
 func Run(c *nabat.Context, cfg ai.Config, repo *git.Repository) error {
 	ctx := c.Context()
 	state, err := repo.ReleaseState(ctx)
 	if err != nil {
-		return stop("%s", err.Error())
+		return stop("%w", err)
 	}
 	if Exists(state) {
 		cp, loadErr := Load(state)
 		if loadErr != nil {
-			return stop("%s", loadErr.Error())
+			return stop("%w", loadErr)
 		}
-
 		return Report(c, repo, cp)
 	}
 	if err = Preflight(ctx, repo); err != nil {
@@ -65,107 +74,147 @@ func Run(c *nabat.Context, cfg ai.Config, repo *git.Repository) error {
 	}
 	branch, err := repo.Branch(ctx)
 	if err != nil {
-		return stop("%s", err.Error())
+		return stop("%w", err)
 	}
 	if err = Synced(ctx, repo, remote, branch); err != nil {
 		return err
 	}
 	head, err := repo.Head(ctx)
 	if err != nil {
-		return stop("%s", err.Error())
+		return stop("%w", err)
 	}
-	plan, messages, err := planRelease(c, cfg, repo, remote, branch, head)
+	view, err := planRelease(c, cfg, repo, remote, branch, head)
 	if err != nil {
 		return err
 	}
-	c.Println(Preview(plan, messages))
-	ok, err := c.Confirm("Type release to publish.", nabat.WithConfirmValue("release"))
+	gen := func(genCtx context.Context, prompt string) (commit.Message, error) {
+		return commit.Generate(genCtx, cfg, prompt)
+	}
+	return reviewAndPublish(c, repo, state, view, formChoose, typedConfirm, gen, commit.UI{}, githubDraft, Remove)
+}
+
+func reviewAndPublish(c *nabat.Context, repo *git.Repository, state string, view reviewData, choose menuChoose, confirm func(*nabat.Context) (bool, error), gen commit.Generator, ui commit.UI, draft draftFn, remove func(string) error) error {
+	ctx := c.Context()
+	showSummary(c, view)
+	ok, err := review(c, &view, choose, confirm)
 	if err != nil {
+		return err
+	}
+	if err = c.Context().Err(); err != nil {
 		return err
 	}
 	if !ok {
-		return begin(false, state, plan)
+		return begin(false, state, view.Plan)
+	}
+	if err = recheck(ctx, repo, view.Plan); err != nil {
+		return err
 	}
 	token, err := github.Token()
 	if err != nil {
-		return stop("%s", err.Error())
+		return stop("%w", err)
 	}
-	if err = begin(true, state, plan); err != nil {
+	if err = c.Context().Err(); err != nil {
 		return err
 	}
-	c.Println("Publication has started.")
+	if err = begin(true, state, view.Plan); err != nil {
+		return err
+	}
 	cp, err := Load(state)
 	if err != nil {
-		return stop("%s", err.Error())
+		return stop("load checkpoint: %w", err)
 	}
-	if err = publishModules(c, cfg, repo, state, &cp); err != nil {
-		return err
-	}
-	if err = publishProject(ctx, repo, state, &cp); err != nil {
-		return err
-	}
-	client, err := github.New(token)
-	if err != nil {
-		return stop("%s", err.Error())
-	}
-	url, draftErr := client.Draft(ctx, cp.Plan.ProjectTag, cp.Plan.Head, cp.Plan.ProjectName, cp.Plan.Notes)
-	if draftErr != nil {
-		return FinishDraft(state, &cp, "", draftErr)
-	}
-	c.Success("Draft", "url", url)
-
-	return FinishDraft(state, &cp, url, nil)
+	c.Println("Publication has started.")
+	return publishLoaded(c, repo, state, token, &cp, view, gen, ui, draft, remove)
 }
 
-func planRelease(c *nabat.Context, cfg ai.Config, repo *git.Repository, remote, branch, head string) (Plan, map[string]string, error) {
+func recheck(ctx context.Context, repo *git.Repository, plan Plan) error {
+	if err := repo.Preflight(ctx); err != nil {
+		return stop("the work tree changed after approval. nothing was tagged: %w", err)
+	}
+	changes, err := repo.Status(ctx)
+	if err != nil {
+		return stop("%w", err)
+	}
+	if len(changes) > 0 {
+		return stop("%s", "the work tree has uncommitted changes. nothing was tagged.")
+	}
+	branch, err := repo.Branch(ctx)
+	if err != nil {
+		return stop("%w", err)
+	}
+	if branch != plan.Branch {
+		return stop("branch is %s, want %s. nothing was tagged.", branch, plan.Branch)
+	}
+	head, err := repo.Head(ctx)
+	if err != nil {
+		return stop("%w", err)
+	}
+	if head != plan.Head {
+		return stop("HEAD is %s, want %s. nothing was tagged.", head, plan.Head)
+	}
+	if err = Synced(ctx, repo, plan.Remote, plan.Branch); err != nil {
+		return stop("%w", err)
+	}
+	return nil
+}
+
+func planRelease(c *nabat.Context, cfg ai.Config, repo *git.Repository, remote, branch, head string) (reviewData, error) {
 	ctx := c.Context()
 	mods, byPath, err := loadModules(ctx, repo)
 	if err != nil {
-		return Plan{}, nil, err
+		return reviewData{}, err
 	}
 	requires, edges := directEdges(mods, byPath)
 	order, err := Build(mods, requires)
 	if err != nil {
-		return Plan{}, nil, err
+		return reviewData{}, err
 	}
 	tags, err := repo.Tags(ctx)
 	if err != nil {
-		return Plan{}, nil, err
+		return reviewData{}, err
 	}
 	changed, latest, subjects, shas, commits, err := changes(ctx, repo, mods, tags)
 	if err != nil {
-		return Plan{}, nil, err
+		return reviewData{}, err
 	}
 	set := ReleaseSet(order, changed, edges)
 	selected := map[string]string{}
-	for _, path := range set {
+	bump := map[string]string{}
+	for i, path := range set {
 		mod := byPath[path]
-		version, chooseErr := chooseVersion(c, mod.Dir, mod.Path, latest[path], commits[path], releaseReasons(mod, selected, byPath, changed[path]))
+		version, kind, chooseErr := chooseVersion(c, mod.Dir, mod.Path, latest[path], commits[path], releaseReasons(mod, selected, byPath, changed[path]), i+1, len(set))
 		if chooseErr != nil {
-			return Plan{}, nil, chooseErr
+			return reviewData{}, chooseErr
 		}
 		tag := mod.Dir + "/" + version
 		exists, tagErr := repo.TagExists(ctx, tag)
 		if tagErr != nil {
-			return Plan{}, nil, stop("%s", tagErr.Error())
+			return reviewData{}, stop("%w", tagErr)
 		}
 		if exists {
-			return Plan{}, nil, stop("tag %s already exists. forge will not move it.", tag)
+			return reviewData{}, stop("tag %s already exists. forge will not move it.", tag)
 		}
 		selected[path] = version
+		bump[path] = kind
 	}
-	modules := plannedModules(set, byPath, selected)
+	if len(set) > 0 {
+		c.Success(countNoun(len(set), "module version selected", "module versions selected"))
+	}
+	modules, err := plannedModules(set, byPath, selected)
+	if err != nil {
+		return reviewData{}, err
+	}
 	now := time.Now().UTC()
 	project, err := ProjectTag(now.Year(), int(now.Month()), now.Day(), func(name string) (bool, error) {
 		return repo.TagExists(ctx, name)
 	})
 	if err != nil {
-		return Plan{}, nil, err
+		return reviewData{}, err
 	}
 	calver := strings.TrimPrefix(project, "release-")
 	cats, ignore, err := readCategories(repo.Root())
 	if err != nil {
-		return Plan{}, nil, err
+		return reviewData{}, err
 	}
 	rows := inventory(mods, selected, latest)
 	doc := releasenotes.Document{
@@ -175,11 +224,9 @@ func planRelease(c *nabat.Context, cfg ai.Config, repo *git.Repository, remote, 
 		PreviousProject: previousProject(tags, project),
 		ProjectTag:      project,
 	}
-	notes, err := releaseNotes(len(set) == 0, func() (string, error) {
-		return modelNotes(c, cfg, repo, modules, subjects, shas, latest, byPath, cats, ignore, doc)
-	}, rows, cats, doc.PreviousProject, project)
+	drafted, _, err := releaseNotes(c, cfg, repo, modules, subjects, shas, latest, byPath, cats, ignore, doc)
 	if err != nil {
-		return Plan{}, nil, err
+		return reviewData{}, err
 	}
 	messages := map[string]string{}
 	for _, mod := range modules {
@@ -188,7 +235,7 @@ func planRelease(c *nabat.Context, cfg ai.Config, repo *git.Repository, remote, 
 		}
 		text, msgErr := ModuleMessage(mod.Dir, mod.Version, subjects[mod.Path])
 		if msgErr != nil {
-			return Plan{}, nil, msgErr
+			return reviewData{}, msgErr
 		}
 		messages[mod.Dir] = text
 	}
@@ -196,20 +243,36 @@ func planRelease(c *nabat.Context, cfg ai.Config, repo *git.Repository, remote, 
 	for _, mod := range modules {
 		tagModules = append(tagModules, TagModule{Name: mod.Dir, Version: mod.Version})
 	}
-	if _, msgErr := ProjectMessage(calver, tagModules); msgErr != nil {
-		return Plan{}, nil, msgErr
+	projectMessage, msgErr := ProjectMessage(calver, tagModules)
+	if msgErr != nil {
+		return reviewData{}, msgErr
 	}
+	warnings := append([]string{}, drafted.Breaking...)
+	info, goWarns, goErr := goLines(ctx, repo, modules, byPath, latest)
+	if goErr != nil {
+		return reviewData{}, goErr
+	}
+	warnings = append(warnings, goWarns...)
 	plan := Plan{
 		Remote:      remote,
 		Branch:      branch,
 		Head:        head,
 		ProjectTag:  project,
 		ProjectName: "Rivaas " + calver,
-		Notes:       notes,
+		Notes:       drafted.Markdown,
 		Modules:     modules,
 	}
-
-	return plan, messages, nil
+	return reviewData{
+		Plan:           plan,
+		Files:          byPath,
+		Previous:       latest,
+		Messages:       messages,
+		ProjectMessage: projectMessage,
+		Bump:           bump,
+		Sections:       drafted.Sections,
+		Warnings:       warnings,
+		Info:           info,
+	}, nil
 }
 
 func begin(ok bool, path string, plan Plan) error {
@@ -220,12 +283,58 @@ func begin(ok bool, path string, plan Plan) error {
 	return Create(path, plan)
 }
 
-func releaseNotes(empty bool, gen func() (string, error), rows []releasenotes.InventoryRow, cats []releasenotes.Category, previous, project string) (string, error) {
-	if empty {
-		return releasenotes.EmptyNotes(rows, cats, repoURL, previous, project)
+func releaseNotes(c *nabat.Context, cfg ai.Config, repo *git.Repository, modules []PlanModule, subjects, shas map[string][]string, latest map[string]string, byPath map[string]ModuleFile, cats []releasenotes.Category, ignore []string, doc releasenotes.Document) (releasenotes.DraftResult, map[string]map[int]bool, error) {
+	if len(modules) == 0 {
+		drafted, err := releasenotes.EmptyDraft(doc.Inventory, cats, repoURL, doc.PreviousProject, doc.ProjectTag)
+		return drafted, nil, err
 	}
+	token, err := github.Token()
+	if err != nil {
+		return releasenotes.DraftResult{}, nil, stop("%w", err)
+	}
+	client, err := github.New(token)
+	if err != nil {
+		return releasenotes.DraftResult{}, nil, stop("%w", err)
+	}
+	return draftRelease(c, cfg, repo, modules, subjects, shas, latest, byPath, cats, ignore, doc, client, ai.Generate)
+}
 
-	return gen()
+func goLines(ctx context.Context, repo *git.Repository, modules []PlanModule, byPath map[string]ModuleFile, latest map[string]string) ([]string, []string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	var info, warnings []string
+	for _, mod := range modules {
+		file := byPath[mod.Path]
+		if file.Go == "" {
+			continue
+		}
+		prev := latest[mod.Path]
+		if prev == "" {
+			info = append(info, mod.Dir+" requires Go "+file.Go+" or later.")
+			continue
+		}
+		if ctx.Err() != nil {
+			return nil, nil, ctx.Err()
+		}
+		blob, err := repo.Blob(ctx, mod.Dir+"/"+prev, filepath.Join(mod.Dir, "go.mod"))
+		if err != nil {
+			continue
+		}
+		parsed, parseErr := modfile.Parse("go.mod", blob, nil)
+		if parseErr != nil || parsed.Go == nil || parsed.Go.Version == "" {
+			continue
+		}
+		old := parsed.Go.Version
+		up, cmpErr := goIncreased(file.Go, old)
+		if cmpErr != nil {
+			continue
+		}
+		if up {
+			warnings = append(warnings, "Go version  "+mod.Dir+" requires Go "+file.Go+" or later.")
+		}
+	}
+	return info, warnings, nil
 }
 
 func loadModules(ctx context.Context, repo *git.Repository) ([]Module, map[string]ModuleFile, error) {
@@ -306,31 +415,31 @@ func changes(ctx context.Context, repo *git.Repository, mods []Module, tags []st
 	return changed, latest, subjects, shas, messages, nil
 }
 
-func plannedModules(set []string, byPath map[string]ModuleFile, selected map[string]string) []PlanModule {
+func plannedModules(set []string, byPath map[string]ModuleFile, selected map[string]string) ([]PlanModule, error) {
 	out := make([]PlanModule, 0, len(set))
 	for _, path := range set {
 		file := byPath[path]
 		requires := map[string]string{}
-		needs := false
 		for _, dep := range file.Direct {
 			version, ok := selected[dep]
 			if !ok || version == file.Requires[dep] {
 				continue
 			}
+			if err := requireDirection(file.Requires[dep], version); err != nil {
+				return nil, stop("%w", err)
+			}
 			requires[dep] = version
-			needs = true
 		}
 		out = append(out, PlanModule{
 			Path:        path,
 			Dir:         file.Dir,
 			Version:     selected[path],
 			Tag:         file.Dir + "/" + selected[path],
-			NeedsCommit: needs,
+			NeedsCommit: len(requires) > 0,
 			Requires:    requires,
 		})
 	}
-
-	return out
+	return out, nil
 }
 
 func inventory(mods []Module, selected, latest map[string]string) []releasenotes.InventoryRow {
@@ -375,149 +484,6 @@ func readCategories(root string) ([]releasenotes.Category, []string, error) {
 	}
 
 	return cats, ignore, nil
-}
-
-func modelNotes(c *nabat.Context, cfg ai.Config, repo *git.Repository, modules []PlanModule, subjects, shas map[string][]string, latest map[string]string, byPath map[string]ModuleFile, cats []releasenotes.Category, ignore []string, doc releasenotes.Document) (string, error) {
-	ctx := c.Context()
-	token, err := github.Token()
-	if err != nil {
-		return "", stop("%s", err.Error())
-	}
-	client, err := github.New(token)
-	if err != nil {
-		return "", stop("%s", err.Error())
-	}
-	var aggregate []releasenotes.Pull
-	seenPull := map[int]bool{}
-	var rawMarker [4]byte
-	if _, err = rand.Read(rawMarker[:]); err != nil {
-		return "", err
-	}
-	promptModules := make([]releasenotes.PromptModule, 0, len(modules))
-	allowed := make([]string, 0, len(modules))
-	numbers := map[string]map[int]bool{}
-	versions := map[string]string{}
-	// Pull requests and diffs run before drafting. Show them, or the
-	// terminal stays blank until the first notes request.
-	err = c.Spinner(func(sp *nabat.Spinner) error {
-		for _, mod := range modules {
-			sp.SetText("Gathering release data for " + mod.Dir)
-			allowed = append(allowed, mod.Dir)
-			versions[mod.Dir] = mod.Version
-			numbers[mod.Dir] = map[int]bool{}
-			modulePulls, pullErr := pullsForCommits(ctx, client, shas[mod.Path])
-			if pullErr != nil {
-				return stop("%s", pullErr.Error())
-			}
-			kept := keepPulls(modulePulls, cats, ignore)
-			var block strings.Builder
-			for _, pull := range kept {
-				fmt.Fprintf(&block, "#%d %s\n", pull.Number, pull.Title)
-				numbers[mod.Dir][pull.Number] = true
-				aggregate = uniquePulls(aggregate, seenPull, pull)
-			}
-			spec := moduleRange(mod.Dir, latest[mod.Path])
-			diff, diffErr := repo.DiffRange(ctx, spec, mod.Dir)
-			if diffErr != nil {
-				return stop("%s", diffErr.Error())
-			}
-			promptModules = append(promptModules, releasenotes.PromptModule{
-				Name:     mod.Dir,
-				Previous: latest[mod.Path],
-				Version:  mod.Version,
-				Requires: requireLines(mod.Requires, byPath),
-				Commits:  strings.Join(subjects[mod.Path], "\n"),
-				Diff:     diff,
-				Pulls:    block.String(),
-			})
-		}
-		sp.SetText("Gathered release data")
-
-		return nil
-	}, nabat.WithTitle("Gathering release data"))
-	if err != nil {
-		return "", err
-	}
-	doc.Pulls = aggregate
-	doc.NewContributors = newContributors(aggregate)
-	marker := fmt.Sprintf("RIVAAS_DATA_%x", rawMarker)
-	parsed := make([]releasenotes.ModelModule, 0, len(promptModules))
-	for _, mod := range promptModules {
-		prompt := commit.Redact(releasenotes.ModulePrompt(marker, mod))
-		raw, reqErr := requestNotes(c, cfg, "Drafting release notes for "+mod.Name, "Drafted release notes for "+mod.Name, prompt)
-		if reqErr != nil {
-			if errors.Is(reqErr, context.DeadlineExceeded) {
-				return "", stop("the release notes request for %s timed out after %s", mod.Name, ai.Timeout)
-			}
-
-			return "", stop("release notes for %s: %s", mod.Name, reqErr.Error())
-		}
-		item, parseErr := releasenotes.ParseModule(raw, mod.Name, numbers[mod.Name])
-		if parseErr != nil {
-			return "", stop("release notes for %s: %s", mod.Name, parseErr.Error())
-		}
-		parsed = append(parsed, item)
-	}
-	allNumbers := map[int]bool{}
-	for _, set := range numbers {
-		for n := range set {
-			allNumbers[n] = true
-		}
-	}
-	highlightPrompt := commit.Redact(releasenotes.HighlightsPrompt(marker, parsed))
-	rawHighlights, reqErr := requestNotes(c, cfg, "Drafting release highlights", "Drafted release highlights", highlightPrompt)
-	if reqErr != nil {
-		if errors.Is(reqErr, context.DeadlineExceeded) {
-			return "", stop("the release highlights request timed out after %s", ai.Timeout)
-		}
-
-		return "", stop("release highlights: %s", reqErr.Error())
-	}
-	highlights, parseErr := releasenotes.ParseHighlights(rawHighlights, allNumbers)
-	if parseErr != nil {
-		return "", stop("release highlights: %s", parseErr.Error())
-	}
-	assembled, err := json.MarshalIndent(releasenotes.ModelNotes{
-		Highlights: highlights,
-		Modules:    parsed,
-	}, "", "  ")
-	if err != nil {
-		return "", stop("%s", err.Error())
-	}
-	notes, err := AcceptNotes(string(assembled), allowed, numbers, func(seed string) (string, error) {
-		return c.TextInput("Edit release notes", nabat.WithEditor(), nabat.WithPrefill(seed))
-	})
-	if err != nil {
-		return "", err
-	}
-
-	return releasenotes.Apply(notes, versions, doc)
-}
-
-// requestNotes runs one model call under its own spinner.
-// A long notes request otherwise leaves the terminal looking idle.
-func requestNotes(c *nabat.Context, cfg ai.Config, title, done, prompt string) (string, error) {
-	var raw string
-	var timedOut bool
-	err := c.Spinner(func(sp *nabat.Spinner) error {
-		genCtx, cancel := context.WithTimeout(c.Context(), ai.Timeout)
-		defer cancel()
-		text, genErr := ai.Generate(genCtx, cfg, prompt)
-		raw = text
-		timedOut = errors.Is(genCtx.Err(), context.DeadlineExceeded)
-		if genErr != nil || timedOut {
-			return genErr
-		}
-		// The finished line stays on screen, so it should not still say "Drafting".
-		sp.SetText(done)
-
-		return nil
-	}, nabat.WithTitle(title))
-	if timedOut {
-		return raw, context.DeadlineExceeded
-	}
-
-	return raw, err
 }
 
 func keepPulls(pulls []github.Pull, cats []releasenotes.Category, ignore []string) []releasenotes.Pull {
@@ -565,26 +531,6 @@ func uniquePulls(dst []releasenotes.Pull, seen map[int]bool, pull releasenotes.P
 	seen[pull.Number] = true
 
 	return append(dst, pull)
-}
-
-func pullsForCommits(ctx context.Context, client *github.Client, shas []string) ([]github.Pull, error) {
-	var out []github.Pull
-	seen := map[int]bool{}
-	for _, sha := range shas {
-		page, err := client.Pulls(ctx, sha)
-		if err != nil {
-			return nil, err
-		}
-		for _, pull := range page {
-			if seen[pull.Number] {
-				continue
-			}
-			seen[pull.Number] = true
-			out = append(out, pull)
-		}
-	}
-
-	return out, nil
 }
 
 type projectStamp struct {
@@ -665,141 +611,4 @@ func previousProject(tags []string, current string) string {
 	}
 
 	return best.name
-}
-
-func publishModules(c *nabat.Context, cfg ai.Config, repo *git.Repository, state string, cp *Checkpoint) error {
-	ctx := c.Context()
-	for i := range cp.Plan.Modules {
-		mod := &cp.Plan.Modules[i]
-		sha := cp.Plan.Head
-		message := ""
-		if mod.NeedsCommit {
-			committed, commitErr := commitModule(c, cfg, repo, state, cp, mod)
-			if commitErr != nil {
-				return commitErr
-			}
-			sha = committed
-		}
-		if mod.CommitSHA != "" {
-			sha = mod.CommitSHA
-		}
-		tags, tagErr := repo.Tags(ctx)
-		if tagErr != nil {
-			return stop("%s", tagErr.Error())
-		}
-		prev, _ := LatestStable(tags, mod.Dir)
-		lines, err := repo.Subjects(ctx, moduleRange(mod.Dir, prev), mod.Dir, 0)
-		if err != nil {
-			return stop("%s", err.Error())
-		}
-		message, err = ModuleMessage(mod.Dir, mod.Version, lines)
-		if err != nil {
-			return err
-		}
-		if mod.NeedsCommit {
-			c.Println(message)
-		}
-		if err = TagAndPublish(ctx, repo, state, cp, mod, sha, message); err != nil {
-			return err
-		}
-	}
-	head, err := repo.Head(ctx)
-	if err != nil {
-		return stop("%s", err.Error())
-	}
-	cp.Plan.Head = head
-
-	return Save(state, cp)
-}
-
-func commitModule(c *nabat.Context, cfg ai.Config, repo *git.Repository, state string, cp *Checkpoint, mod *PlanModule) (string, error) {
-	ctx := c.Context()
-	moduleDir := filepath.Join(repo.Root(), mod.Dir)
-	if err := TidyValidation(ctx, moduleDir, mod.Requires); err != nil {
-		return "", stop("%s", err.Error())
-	}
-	result, err := TidyInPlace(ctx, repo, mod.Dir, mod.Requires)
-	if err != nil {
-		return "", stop("%s", err.Error())
-	}
-	diff, err := repo.DiffHEAD(ctx, result.Paths)
-	if err != nil {
-		restoreErr := Restore(filepath.Join(moduleDir, "go.mod"), result.OriginalMod, filepath.Join(moduleDir, "go.sum"), result.OriginalSum, result.SumExisted)
-
-		return "", afterRestore(stop("%s", err.Error()), restoreErr)
-	}
-	c.Println(diff)
-	prompt, err := DependencyPrompt(mod.Dir, result.Paths, diff)
-	if err != nil {
-		restoreErr := Restore(filepath.Join(moduleDir, "go.mod"), result.OriginalMod, filepath.Join(moduleDir, "go.sum"), result.OriginalSum, result.SumExisted)
-
-		return "", afterRestore(err, restoreErr)
-	}
-	gen := func(genCtx context.Context, text string) (commit.Message, error) {
-		return commit.Generate(genCtx, cfg, text)
-	}
-	message, ok, err := commit.Accept(c, commit.UI{}, mod.Dir, prompt, gen, len(mod.CommitPaths))
-	if err != nil {
-		return "", err
-	}
-	if !ok {
-		restoreErr := Restore(filepath.Join(moduleDir, "go.mod"), result.OriginalMod, filepath.Join(moduleDir, "go.sum"), result.OriginalSum, result.SumExisted)
-
-		return "", afterRestore(DeclinedCommit(cp), restoreErr)
-	}
-	mod.CommitMessage = message
-	mod.CommitPaths = result.Paths
-	if err = CommitRecorded(ctx, repo, state, cp, mod); err != nil {
-		return "", err
-	}
-
-	return mod.CommitSHA, nil
-}
-
-func publishProject(ctx context.Context, repo *git.Repository, state string, cp *Checkpoint) error {
-	head, err := repo.Head(ctx)
-	if err != nil {
-		return stop("%s", err.Error())
-	}
-	modules := make([]TagModule, 0, len(cp.Plan.Modules))
-	for _, mod := range cp.Plan.Modules {
-		modules = append(modules, TagModule{Name: mod.Dir, Version: mod.Version})
-	}
-	message, err := ProjectMessage(strings.TrimPrefix(cp.Plan.ProjectTag, "release-"), modules)
-	if err != nil {
-		return err
-	}
-	if err = CreateTag(ctx, repo, cp.Plan.ProjectTag, head, message); err != nil {
-		return err
-	}
-	peeled, err := repo.Peel(ctx, cp.Plan.ProjectTag)
-	if err != nil {
-		return stop("%s", err.Error())
-	}
-	if peeled != head {
-		return stop("%s points at %s. forge will not move it.", cp.Plan.ProjectTag, peeled)
-	}
-	cp.ProjectStep = "tagged"
-	cp.Plan.Head = head
-	if err = Save(state, cp); err != nil {
-		return err
-	}
-	refspecs := []string{"refs/heads/" + cp.Plan.Branch, "refs/tags/" + cp.Plan.ProjectTag}
-	if err = repo.PushAtomic(ctx, cp.Plan.Remote, refspecs); err != nil {
-		return uncertainPush(cp.Plan.Remote)
-	}
-	branch, err := repo.RemoteBranch(ctx, cp.Plan.Remote, cp.Plan.Branch)
-	if err != nil {
-		return stop("%s", err.Error())
-	}
-	_, remotePeeled, err := repo.RemotePeeled(ctx, cp.Plan.Remote, cp.Plan.ProjectTag)
-	if err != nil {
-		return stop("%s", err.Error())
-	}
-	if err = pushConfirmed(branch, head, remotePeeled, head); err != nil {
-		return err
-	}
-	cp.ProjectStep = "pushed"
-
-	return Save(state, cp)
 }

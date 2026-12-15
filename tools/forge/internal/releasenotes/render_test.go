@@ -30,7 +30,7 @@ func TestRenderExample(t *testing.T) {
 	})
 	require.NoError(t, err)
 	repo := "https://github.com/rivaas-dev/rivaas"
-	got, err := Apply(notes, map[string]string{"errors": "v0.8.0", "app": "v0.22.0"}, Document{
+	drafted, err := ApplyDraft(notes, map[string]string{"errors": "v0.8.0", "app": "v0.22.0"}, Document{
 		Inventory: []InventoryRow{
 			{Dir: "app", Previous: "v0.21.0", Current: "v0.22.0", PrevTag: "app/v0.21.0", CurTag: "app/v0.22.0", Status: "Updated"},
 			{Dir: "errors", Previous: "v0.7.1", Current: "v0.8.0", PrevTag: "errors/v0.7.1", CurTag: "errors/v0.8.0", Status: "Updated"},
@@ -45,7 +45,7 @@ func TestRenderExample(t *testing.T) {
 		ProjectTag: "release-2026.12.10",
 	})
 	require.NoError(t, err)
-	assert.Equal(t, exampleMarkdown(repo), got)
+	assert.Equal(t, exampleMarkdown(repo), drafted.Markdown)
 }
 
 func TestRejectsLogin(t *testing.T) {
@@ -58,11 +58,11 @@ func TestRejectsLogin(t *testing.T) {
 
 func TestEmptyRelease(t *testing.T) {
 	t.Parallel()
-	got, err := EmptyNotes(nil, nil, "https://github.com/rivaas-dev/rivaas", "", "release-2026.12.10")
+	drafted, err := EmptyDraft(nil, nil, "https://github.com/rivaas-dev/rivaas", "", "release-2026.12.10")
 	require.NoError(t, err)
-	assert.Contains(t, got, "No module changes in this release.")
-	assert.Contains(t, got, "No modules were released.")
-	assert.NotContains(t, got, "## New Contributors")
+	assert.Contains(t, drafted.Markdown, "No module changes in this release.")
+	assert.Contains(t, drafted.Markdown, "No modules were released.")
+	assert.NotContains(t, drafted.Markdown, "## New Contributors")
 }
 
 func exampleCategories() []Category {

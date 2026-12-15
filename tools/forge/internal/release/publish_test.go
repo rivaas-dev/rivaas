@@ -12,30 +12,32 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//nolint:gosec // G302: the test removes write permission so a checkpoint save fails.
 package release
 
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"nabat.dev/nabat"
+	"nabat.dev/nabat/nabattest"
 
+	"rivaas.dev/tools/forge/internal/ai"
 	"rivaas.dev/tools/forge/internal/commit"
 	"rivaas.dev/tools/forge/internal/releasenotes"
 )
 
 func TestEmptySkipsModel(t *testing.T) {
 	t.Parallel()
-	notes, err := releaseNotes(true, func() (string, error) {
-		t.Fatal("model called")
-
-		return "", nil
-	}, nil, nil, "", "release-2026.12.10")
+	drafted, _, err := releaseNotes(nil, ai.Config{}, nil, nil, nil, nil, nil, nil, nil, nil, releasenotes.Document{ProjectTag: "release-2026.12.10"})
 	require.NoError(t, err)
-	assert.Contains(t, notes, "No module changes in this release.")
+	assert.Contains(t, drafted.Markdown, "No module changes in this release.")
 }
 
 func TestSecondEditExits(t *testing.T) {
@@ -68,8 +70,11 @@ func TestCommitFailureIsUncertain(t *testing.T) {
 	require.NoError(t, err)
 	loaded.Plan.Modules[0].CommitMessage = "app: update errors\n"
 	loaded.Plan.Modules[0].CommitPaths = []string{"app/go.mod"}
-	err = CommitRecorded(context.Background(), failCommit{}, path, &loaded, &loaded.Plan.Modules[0])
+	cause := errors.New("commit failed")
+	attempted, err := CommitRecorded(context.Background(), failCommit{err: cause}, path, &loaded, &loaded.Plan.Modules[0])
 	require.Error(t, err)
+	assert.True(t, attempted)
+	assert.ErrorIs(t, err, cause)
 	assert.Contains(t, err.Error(), "may have been created")
 	assert.NotContains(t, err.Error(), "No commit was created")
 	again, err := Load(path)
@@ -103,7 +108,9 @@ func TestPushChecksBranchAndPeeledTag(t *testing.T) {
 	err = TagAndPublish(context.Background(), pushGit{head: sha, remote: sha, peeled: other}, path, &loaded, &loaded.Plan.Modules[0], sha, "errors v0.8.0\n")
 	require.Error(t, err)
 	assert.NotEqual(t, StepPushed, loaded.Plan.Modules[0].Step)
-	assert.Contains(t, err.Error(), "will not push again")
+	assert.Contains(t, err.Error(), "was not confirmed")
+	assert.Contains(t, err.Error(), "errors/v0.8.0")
+	assert.Contains(t, err.Error(), "upstream")
 
 	err = pushConfirmed(sha, sha, sha, sha)
 	require.NoError(t, err)
@@ -117,7 +124,7 @@ func TestRemoveOnlyAfterDraft(t *testing.T) {
 	require.NoError(t, Create(path, Plan{ProjectTag: "release-2026.12.10"}))
 	cp, err := Load(path)
 	require.NoError(t, err)
-	err = FinishDraft(path, &cp, "", errors.New("draft failed"))
+	err = FinishDraft(path, &cp, "", errors.New("draft failed"), nil)
 	require.Error(t, err)
 	assert.True(t, Exists(path))
 }
@@ -130,16 +137,20 @@ func TestCancelWritesNothing(t *testing.T) {
 	assert.False(t, Exists(path))
 }
 
-func TestPreviewOmitsSum(t *testing.T) {
+func TestShowTagsOmitsSum(t *testing.T) {
 	t.Parallel()
-	text := Preview(Plan{
-		Notes: "notes",
-		Modules: []PlanModule{{
-			Dir: "app", Tag: "app/v0.22.0", NeedsCommit: true, Requires: map[string]string{"rivaas.dev/errors": "v0.8.0"},
-		}},
-	}, nil)
-	assert.NotContains(t, text, "go.sum")
-	assert.Contains(t, text, "Tag message is shown after the dependency commit.")
+	streams, _, out, _ := nabattest.NewIO()
+	app := nabat.MustNew("forge", nabat.WithIO(streams))
+	c := nabattest.Context(t, app)
+	err := showTags(c, reviewData{
+		Plan: Plan{ProjectTag: "release-2026.12.10", Modules: []PlanModule{{
+			Dir: "app", Version: "v0.22.0", NeedsCommit: true,
+		}}},
+		ProjectMessage: "Rivaas 2026.12.10\n",
+	})
+	require.NoError(t, err)
+	assert.NotContains(t, out.String(), "go.sum")
+	assert.Contains(t, out.String(), "Tag message available after the dependency commit.")
 }
 
 func TestDownloadUsesModDownload(t *testing.T) {
@@ -148,15 +159,36 @@ func TestDownloadUsesModDownload(t *testing.T) {
 	err := download(context.Background(), "rivaas.dev/errors", "v0.8.0", func(_ context.Context, args []string) ([]byte, error) {
 		got = args
 
-		return []byte(`{"Version":"v0.8.0"}`), nil
+		return []byte(`{"Path":"rivaas.dev/errors","Version":"v0.8.0"}`), nil
 	}, 1, 0)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"mod", "download", "-json", "rivaas.dev/errors@v0.8.0"}, got)
 }
 
-type failCommit struct{}
+type failCommit struct {
+	err    error
+	sha    string
+	empty  bool
+	after  func()
+	commit func(context.Context, string, []string, []string) (string, error)
+}
 
-func (failCommit) CommitFiles(context.Context, string, []string, []string) (string, error) {
+func (f failCommit) CommitFiles(ctx context.Context, message string, add, commit []string) (string, error) {
+	if f.commit != nil {
+		return f.commit(ctx, message, add, commit)
+	}
+	if f.after != nil {
+		f.after()
+	}
+	if f.err != nil {
+		return "", f.err
+	}
+	if f.empty {
+		return "", nil
+	}
+	if f.sha != "" {
+		return f.sha, nil
+	}
 	return "", errors.New("commit failed")
 }
 
@@ -185,7 +217,7 @@ func TestIndependentModuleTag(t *testing.T) {
 	require.NoError(t, err)
 	err = pushConfirmed(dep, base, base, base)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "does not match")
+	assert.Contains(t, err.Error(), "want")
 }
 
 type pushGit struct {
@@ -241,4 +273,93 @@ func TestModuleMessageBlankLine(t *testing.T) {
 	got, err := ModuleMessage("errors", "v0.8.0", []string{"errors: add a sentinel for a missing field"})
 	require.NoError(t, err)
 	assert.Equal(t, "errors v0.8.0\n\n- add a sentinel for a missing field\n", got)
+	two, err := ModuleMessage("router", "v0.16.0", []string{
+		"router: add configurable request timeouts",
+		"router: remove the legacy timeout option",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "router v0.16.0\n\n- add configurable request timeouts\n\n- remove the legacy timeout option\n", two)
+}
+
+func TestCommitRecordedSaveBeforeCommit(t *testing.T) {
+	t.Parallel()
+	called := false
+	attempted, err := CommitRecorded(context.Background(), failCommit{commit: func(context.Context, string, []string, []string) (string, error) {
+		called = true
+		return "", errors.New("should not commit")
+	}}, filepath.Join(t.TempDir(), "missing", "forge-release.json"), &Checkpoint{}, &PlanModule{Dir: "app"})
+	require.Error(t, err)
+	assert.False(t, attempted)
+	assert.False(t, called)
+}
+
+func TestCommitRecordedEmptySHA(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "forge-release.json")
+	require.NoError(t, Create(path, Plan{Modules: []PlanModule{{Dir: "app", Step: StepApproved}}}))
+	loaded, err := Load(path)
+	require.NoError(t, err)
+	loaded.Plan.Modules[0].CommitMessage = "app: update dependencies\n"
+	loaded.Plan.Modules[0].CommitPaths = []string{"app/go.mod"}
+	attempted, err := CommitRecorded(context.Background(), failCommit{empty: true}, path, &loaded, &loaded.Plan.Modules[0])
+	require.Error(t, err)
+	assert.True(t, attempted)
+	assert.Contains(t, err.Error(), "may have been created")
+	assert.Empty(t, loaded.Plan.Modules[0].CommitSHA)
+}
+
+func TestCommitRecordedKeepsSHAWhenSaveFails(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "forge-release.json")
+	require.NoError(t, Create(path, Plan{Modules: []PlanModule{{Dir: "app", Step: StepApproved}}}))
+	loaded, err := Load(path)
+	require.NoError(t, err)
+	loaded.Plan.Modules[0].CommitMessage = "app: update dependencies\n"
+	loaded.Plan.Modules[0].CommitPaths = []string{"app/go.mod"}
+	sha := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	attempted, err := CommitRecorded(context.Background(), failCommit{
+		sha: sha,
+		after: func() {
+			require.NoError(t, os.Chmod(dir, 0o500))
+		},
+	}, path, &loaded, &loaded.Plan.Modules[0])
+	require.NoError(t, os.Chmod(dir, 0o700))
+	require.Error(t, err)
+	assert.True(t, attempted)
+	assert.Contains(t, err.Error(), sha)
+	assert.Contains(t, err.Error(), "the checkpoint was not saved")
+}
+
+func TestDownloadJSON(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name, body, wantErr string
+	}{
+		{"proxy error", `{"Path":"rivaas.dev/errors","Version":"v0.8.0","Error":"missing"}`, "missing"},
+		{"wrong path", `{"Path":"other","Version":"v0.8.0"}`, "download path is other"},
+		{"missing path", `{"Version":"v0.8.0"}`, "no path"},
+		{"matching module", `{"Path":"rivaas.dev/errors","Version":"v0.9.0"}`, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := downloadVersion("rivaas.dev/errors", []byte(tc.body))
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.wantErr)
+		})
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	err := download(ctx, "rivaas.dev/errors", "v0.8.0", func(context.Context, []string) ([]byte, error) {
+		cancel()
+		return []byte(`{"Path":"rivaas.dev/errors","Version":"v0.8.0","Error":"not on the proxy"}`), nil
+	}, 2, time.Hour)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.Contains(t, err.Error(), "not on the proxy")
 }

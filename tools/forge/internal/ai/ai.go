@@ -43,13 +43,20 @@ type Config struct {
 	ExplicitModel bool
 	HTTP          *http.Client
 	BaseURL       string
+	// Effort selects reasoning depth for this call. Empty keeps the model default.
+	// It is not a flag. Commit generation sets EffortLow.
+	Effort string
 }
+
+// EffortLow asks a reasoning model for its fastest accepted depth.
+// grok-4.7 rejects "none".
+const EffortLow = "low"
 
 const xaiBaseURL = "https://api.x.ai/v1"
 
 // Timeout is how long release-notes generation waits for the model.
-// Commit generation sets its own shorter deadline on the context.
-// Tests shorten this value.
+// Commit generation sets its own deadline on the context.
+// Tests shorten either value.
 var Timeout = 3 * time.Minute
 
 // Model checks the provider and fills the default model.
@@ -93,9 +100,16 @@ func Generate(ctx context.Context, cfg Config, prompt string) (string, error) {
 	if err != nil {
 		return "", scrub(err, key)
 	}
-	resp, err := model.Generate(ctx, fantasy.Call{
+	call := fantasy.Call{
 		Prompt: fantasy.Prompt{fantasy.NewUserMessage(prompt)},
-	})
+	}
+	if cfg.Effort != "" {
+		effort := openai.ReasoningEffort(cfg.Effort)
+		call.ProviderOptions = openai.NewResponsesProviderOptions(&openai.ResponsesProviderOptions{
+			ReasoningEffort: &effort,
+		})
+	}
+	resp, err := model.Generate(ctx, call)
 	if err != nil {
 		return "", scrub(err, key)
 	}
