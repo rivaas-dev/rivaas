@@ -170,6 +170,10 @@ func countNoun(n int, one, many string) string {
 	return fmt.Sprintf("%d %s", n, many)
 }
 
+func phaseDetail(name string, index, total int, action string) string {
+	return fmt.Sprintf("%s · %d / %d · %s", name, index+1, total, action)
+}
+
 func unionNumbers(numbers map[string]map[int]bool) map[int]bool {
 	all := map[int]bool{}
 	for _, set := range numbers {
@@ -180,7 +184,7 @@ func unionNumbers(numbers map[string]map[int]bool) map[int]bool {
 	return all
 }
 
-func draftRelease(c *nabat.Context, cfg ai.Config, repo *git.Repository, modules []PlanModule, subjects, shas map[string][]string, latest map[string]string, byPath map[string]ModuleFile, cats []releasenotes.Category, ignore []string, doc releasenotes.Document, pulls pullLister, gen func(context.Context, ai.Config, string) (string, error)) (releasenotes.DraftResult, map[string]map[int]bool, error) {
+func draftRelease(c *nabat.Context, cfg ai.Config, repo *git.Repository, modules []PlanModule, subjects, shas map[string][]string, latest map[string]string, byPath map[string]ModuleFile, cats []releasenotes.Category, ignore []string, goNote string, doc releasenotes.Document, pulls pullLister, gen func(context.Context, ai.Config, string) (string, error)) (releasenotes.DraftResult, map[string]map[int]bool, error) {
 	var rawMarker [4]byte
 	if _, err := rand.Read(rawMarker[:]); err != nil {
 		return releasenotes.DraftResult{}, nil, err
@@ -194,7 +198,7 @@ func draftRelease(c *nabat.Context, cfg ai.Config, repo *git.Repository, modules
 	seenPull := map[int]bool{}
 	err := runPhase(c, len(modules), "Gathering release data", "Gathered release data for "+countNoun(len(modules), "module", "modules"), func(ctx context.Context, i int, p *nabat.Progress) error {
 		mod := modules[i]
-		p.SetDetail(mod.Dir + " · Reading pull requests and diff")
+		p.SetDetail(phaseDetail(mod.Dir, i, len(modules), "Reading pull requests and diff"))
 		promptMod, kept, moduleNumbers, gatherErr := gatherOne(ctx, repo, pulls, mod, shas[mod.Path], latest[mod.Path], subjects[mod.Path], byPath, cats, ignore)
 		if gatherErr != nil {
 			return gatherErr
@@ -205,6 +209,7 @@ func draftRelease(c *nabat.Context, cfg ai.Config, repo *git.Repository, modules
 		for _, pull := range kept {
 			aggregate = uniquePulls(aggregate, seenPull, pull)
 		}
+		promptMod.GoNote = goNote
 		promptModules = append(promptModules, promptMod)
 		return nil
 	})
@@ -216,7 +221,7 @@ func draftRelease(c *nabat.Context, cfg ai.Config, repo *git.Repository, modules
 	parsed := make([]releasenotes.ModelModule, 0, len(promptModules))
 	err = runPhase(c, len(promptModules)+1, "Generating release notes", "Generated release note drafts", func(ctx context.Context, i int, p *nabat.Progress) error {
 		if i == len(promptModules) {
-			p.SetDetail("Highlights · Summarizing changes across " + countNoun(len(modules), "module", "modules"))
+			p.SetDetail(phaseDetail("Highlights", i, len(promptModules)+1, "Summarizing the release"))
 			raw, reqErr := requestNotes(ctx, cfg, releasenotes.HighlightsPrompt(marker, parsed), gen)
 			if reqErr != nil {
 				return noteFailure(ctx, reqErr, fmt.Sprintf("the release highlights request timed out after %s", ai.Timeout), "release highlights")
@@ -225,11 +230,11 @@ func draftRelease(c *nabat.Context, cfg ai.Config, repo *git.Repository, modules
 			if parseErr != nil {
 				return stop("release highlights: %w", parseErr)
 			}
-			doc.Highlights = highlights
+			doc.Highlights = releasenotes.DropCopiedHighlights(highlights, parsed)
 			return nil
 		}
 		mod := promptModules[i]
-		p.SetDetail(mod.Name + " · Drafting module notes")
+		p.SetDetail(phaseDetail(mod.Name, i, len(promptModules)+1, "Drafting module notes"))
 		raw, reqErr := requestNotes(ctx, cfg, releasenotes.ModulePrompt(marker, mod), gen)
 		if reqErr != nil {
 			return noteFailure(ctx, reqErr, fmt.Sprintf("the release notes request for %s timed out after %s", mod.Name, ai.Timeout), "release notes for "+mod.Name)
@@ -297,4 +302,35 @@ func goIncreased(next, prev string) (bool, error) {
 		return false, fmt.Errorf("invalid go version")
 	}
 	return version.Compare(n, p) > 0, nil
+}
+
+type goFact struct {
+	Dir  string
+	Kind string
+	Next string
+}
+
+func formatGoFacts(facts []goFact) (info, warnings []string) {
+	info = groupGoFacts(facts, "initial", "Requires Go %s or later: %s.")
+	warnings = append(groupGoFacts(facts, "go", "Planned Go requirement: %s or later (%s)."), groupGoFacts(facts, "toolchain", "Planned toolchain: %s (%s).")...)
+	return info, warnings
+}
+
+func groupGoFacts(facts []goFact, kind, format string) []string {
+	var order []string
+	dirs := map[string][]string{}
+	for _, fact := range facts {
+		if fact.Kind != kind {
+			continue
+		}
+		if _, ok := dirs[fact.Next]; !ok {
+			order = append(order, fact.Next)
+		}
+		dirs[fact.Next] = append(dirs[fact.Next], fact.Dir)
+	}
+	lines := make([]string, 0, len(order))
+	for _, next := range order {
+		lines = append(lines, fmt.Sprintf(format, next, strings.Join(dirs[next], ", ")))
+	}
+	return lines
 }

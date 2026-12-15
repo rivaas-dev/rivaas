@@ -84,12 +84,6 @@ func chooseVersion(c *nabat.Context, dir, modulePath, latest string, messages, r
 	} else if _, err = ValidateCustom(version, latest, modulePath); err != nil {
 		return "", "", stop("%w", err)
 	}
-	prev := latest
-	if prev == "" {
-		prev = "initial"
-	}
-	c.Success(fmt.Sprintf("%-8s %s → %s   %s", dir, prev, version, kind))
-
 	return version, kind, nil
 }
 

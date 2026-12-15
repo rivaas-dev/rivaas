@@ -39,7 +39,7 @@ import (
 
 func TestReleaseNotesEmptySkipsProgress(t *testing.T) {
 	t.Parallel()
-	drafted, numbers, err := releaseNotes(nil, ai.Config{}, nil, nil, nil, nil, nil, nil, nil, nil, releasenotes.Document{ProjectTag: "release-2026.12.10"})
+	drafted, numbers, err := releaseNotes(nil, ai.Config{}, nil, nil, nil, nil, nil, nil, nil, nil, "", releasenotes.Document{ProjectTag: "release-2026.12.10"})
 	require.NoError(t, err)
 	assert.Nil(t, numbers)
 	assert.Contains(t, drafted.Markdown, "No module changes in this release.")
@@ -87,7 +87,7 @@ func TestDraftReleaseCountsAndHighlightFailure(t *testing.T) {
 	app := nabat.MustNew("forge", nabat.WithIO(streams))
 	c := nabattest.Context(t, app)
 	one := map[string][]string{"rivaas.dev/binding": {"0123456789abcdef0123456789abcdef01234567"}}
-	_, _, err = draftRelease(c, cfg, repo, modules[:1], nil, one, nil, nil, noteCats(), nil, releasenotes.Document{}, pulls, gen)
+	_, _, err = draftRelease(c, cfg, repo, modules[:1], nil, one, nil, nil, noteCats(), nil, "", releasenotes.Document{}, pulls, gen)
 	require.Error(t, err)
 	assert.Equal(t, 1, gathers)
 	assert.Equal(t, 2, notes)
@@ -130,7 +130,7 @@ func TestDraftReleaseCountsAndHighlightFailure(t *testing.T) {
 	for _, mod := range modules {
 		shas[mod.Path] = []string{"0123456789abcdef0123456789abcdef01234567"}
 	}
-	drafted, _, err := draftRelease(c, cfg, repo, modules, nil, shas, nil, nil, noteCats(), nil, releasenotes.Document{}, pulls, gen)
+	drafted, _, err := draftRelease(c, cfg, repo, modules, nil, shas, nil, nil, noteCats(), nil, "", releasenotes.Document{}, pulls, gen)
 	require.NoError(t, err)
 	assert.Equal(t, 4, gathers)
 	assert.Equal(t, 5, notes)
@@ -283,6 +283,63 @@ type scriptedPulls struct {
 
 func (s scriptedPulls) Pulls(ctx context.Context, sha string) ([]github.Pull, error) {
 	return s.fn(ctx, sha)
+}
+
+func TestRunPhaseCompletion(t *testing.T) {
+	t.Parallel()
+	boom := errors.New("draft failed")
+	for _, tc := range []struct {
+		name    string
+		step    func(context.Context, int, *nabat.Progress) error
+		wantErr error
+	}{
+		{
+			name: "success",
+			step: func(_ context.Context, i int, p *nabat.Progress) error {
+				p.SetDetail(phaseDetail("binding", i, 2, "Drafting module notes"))
+				return nil
+			},
+		},
+		{
+			name:    "failure",
+			step:    func(context.Context, int, *nabat.Progress) error { return boom },
+			wantErr: boom,
+		},
+		{
+			name:    "cancel",
+			step:    func(context.Context, int, *nabat.Progress) error { return context.Canceled },
+			wantErr: context.Canceled,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			streams, _, _, errOut := nabattest.NewIO()
+			app := nabat.MustNew("forge", nabat.WithIO(streams))
+			c := nabattest.Context(t, app)
+			err := runPhase(c, 2, "Generating release notes", "Generated release note drafts", tc.step)
+			text := errOut.String()
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+				assert.NotContains(t, text, "Generated release note drafts")
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, 1, strings.Count(text, "Generated release note drafts"))
+		})
+	}
+}
+
+func TestPhaseDetailCounts(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, action, want string
+		index, total       int
+	}{
+		{"middleware/methodoverride", "Drafting module notes", "middleware/methodoverride · 2 / 24 · Drafting module notes", 1, 24},
+		{"binding", "Reading pull requests and diff", "binding · 1 / 1 · Reading pull requests and diff", 0, 1},
+		{"Highlights", "Summarizing the release", "Highlights · 4 / 4 · Summarizing the release", 3, 4},
+	} {
+		assert.Equal(t, tc.want, phaseDetail(tc.name, tc.index, tc.total, tc.action))
+	}
 }
 
 func noteCats() []releasenotes.Category {

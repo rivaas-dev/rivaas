@@ -475,7 +475,7 @@ func TestVerifyCommittedModuleRejectsParentAndPaths(t *testing.T) {
 				Dir: "app", CommitPaths: tc.paths,
 				Requires: map[string]string{"rivaas.dev/binding": "v0.9.2"},
 			}
-			err := verifyCommittedModule(context.Background(), repo, mod, sha, tc.parent)
+			err = verifyCommittedModule(context.Background(), repo, mod, sha, tc.parent)
 			require.Error(t, err)
 			for _, text := range tc.want {
 				assert.Contains(t, err.Error(), text)

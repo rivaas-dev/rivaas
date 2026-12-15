@@ -46,6 +46,8 @@ type reviewData struct {
 	Sections       []releasenotes.Section
 	Warnings       []string
 	Info           []string
+	Go             []string
+	Inventory      []releasenotes.InventoryRow
 }
 
 // Run publishes one release. A checkpoint from an earlier run is reported and not resumed.
@@ -229,6 +231,13 @@ func planRelease(c *nabat.Context, cfg ai.Config, repo *git.Repository, remote, 
 		return reviewData{}, err
 	}
 	rows := inventory(mods, selected, latest)
+	info, goWarns, goErr := goLines(ctx, repo, modules, byPath, latest)
+	if goErr != nil {
+		return reviewData{}, goErr
+	}
+	if err = ctx.Err(); err != nil {
+		return reviewData{}, err
+	}
 	doc := releasenotes.Document{
 		Inventory:       rows,
 		Categories:      cats,
@@ -236,7 +245,8 @@ func planRelease(c *nabat.Context, cfg ai.Config, repo *git.Repository, remote, 
 		PreviousProject: previousProject(tags, project),
 		ProjectTag:      project,
 	}
-	drafted, _, err := releaseNotes(c, cfg, repo, modules, subjects, shas, latest, byPath, cats, ignore, doc)
+	goNote := strings.Join(append(append([]string{}, goWarns...), info...), "\n")
+	drafted, _, err := releaseNotes(c, cfg, repo, modules, subjects, shas, latest, byPath, cats, ignore, goNote, doc)
 	if err != nil {
 		return reviewData{}, err
 	}
@@ -260,14 +270,6 @@ func planRelease(c *nabat.Context, cfg ai.Config, repo *git.Repository, remote, 
 		return reviewData{}, msgErr
 	}
 	warnings := append([]string{}, drafted.Breaking...)
-	info, goWarns, goErr := goLines(ctx, repo, modules, byPath, latest)
-	if goErr != nil {
-		return reviewData{}, goErr
-	}
-	if err = ctx.Err(); err != nil {
-		return reviewData{}, err
-	}
-	warnings = append(warnings, goWarns...)
 	plan := Plan{
 		Remote:      remote,
 		Branch:      branch,
@@ -287,6 +289,8 @@ func planRelease(c *nabat.Context, cfg ai.Config, repo *git.Repository, remote, 
 		Sections:       drafted.Sections,
 		Warnings:       warnings,
 		Info:           info,
+		Go:             append(append([]string{}, goWarns...), info...),
+		Inventory:      rows,
 	}, nil
 }
 
@@ -298,7 +302,7 @@ func begin(ok bool, path string, plan Plan) error {
 	return Create(path, plan)
 }
 
-func releaseNotes(c *nabat.Context, cfg ai.Config, repo *git.Repository, modules []PlanModule, subjects, shas map[string][]string, latest map[string]string, byPath map[string]ModuleFile, cats []releasenotes.Category, ignore []string, doc releasenotes.Document) (releasenotes.DraftResult, map[string]map[int]bool, error) {
+func releaseNotes(c *nabat.Context, cfg ai.Config, repo *git.Repository, modules []PlanModule, subjects, shas map[string][]string, latest map[string]string, byPath map[string]ModuleFile, cats []releasenotes.Category, ignore []string, goNote string, doc releasenotes.Document) (releasenotes.DraftResult, map[string]map[int]bool, error) {
 	if len(modules) == 0 {
 		drafted, err := releasenotes.EmptyDraft(doc.Inventory, cats, repoURL, doc.PreviousProject, doc.ProjectTag)
 		return drafted, nil, err
@@ -311,22 +315,22 @@ func releaseNotes(c *nabat.Context, cfg ai.Config, repo *git.Repository, modules
 	if err != nil {
 		return releasenotes.DraftResult{}, nil, stop("%w", err)
 	}
-	return draftRelease(c, cfg, repo, modules, subjects, shas, latest, byPath, cats, ignore, doc, client, ai.Generate)
+	return draftRelease(c, cfg, repo, modules, subjects, shas, latest, byPath, cats, ignore, goNote, doc, client, ai.Generate)
 }
 
 func goLines(ctx context.Context, repo *git.Repository, modules []PlanModule, byPath map[string]ModuleFile, latest map[string]string) ([]string, []string, error) {
-	var info, warnings []string
+	var facts []goFact
 	for _, mod := range modules {
 		if err := ctx.Err(); err != nil {
 			return nil, nil, err
 		}
 		file := byPath[mod.Path]
-		if file.Go == "" {
-			continue
-		}
+		currentTool := toolchainOf(filepath.Join(repo.Root(), mod.Dir, "go.mod"))
 		prev := latest[mod.Path]
 		if prev == "" {
-			info = append(info, mod.Dir+" requires Go "+file.Go+" or later.")
+			if file.Go != "" {
+				facts = append(facts, goFact{Dir: mod.Dir, Kind: "initial", Next: file.Go})
+			}
 			continue
 		}
 		blob, blobErr := repo.Blob(ctx, mod.Dir+"/"+prev, filepath.Join(mod.Dir, "go.mod"))
@@ -336,23 +340,48 @@ func goLines(ctx context.Context, repo *git.Repository, modules []PlanModule, by
 		if blobErr != nil {
 			continue
 		}
-		parsed, parseErr := modfile.Parse("go.mod", blob, nil)
-		if parseErr != nil || parsed.Go == nil || parsed.Go.Version == "" {
-			continue
+		prevGo, prevTool := moduleDirectives(blob)
+		if file.Go != "" && prevGo != "" {
+			up, cmpErr := goIncreased(file.Go, prevGo)
+			if cmpErr == nil && up {
+				facts = append(facts, goFact{Dir: mod.Dir, Kind: "go", Next: file.Go})
+			}
 		}
-		old := parsed.Go.Version
-		up, cmpErr := goIncreased(file.Go, old)
-		if cmpErr != nil {
-			continue
-		}
-		if up {
-			warnings = append(warnings, "Go version  "+mod.Dir+" requires Go "+file.Go+" or later.")
+		if currentTool != "" && prevTool != "" {
+			up, cmpErr := goIncreased(currentTool, prevTool)
+			if cmpErr == nil && up {
+				facts = append(facts, goFact{Dir: mod.Dir, Kind: "toolchain", Next: currentTool})
+			}
 		}
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
+	info, warnings := formatGoFacts(facts)
 	return info, warnings, nil
+}
+
+func toolchainOf(path string) string {
+	data, err := os.ReadFile(path) //nolint:gosec // G304: path is a module go.mod inside the repository
+	if err != nil {
+		return ""
+	}
+	_, tool := moduleDirectives(data)
+	return tool
+}
+
+func moduleDirectives(data []byte) (goVer, toolchain string) {
+	file, err := modfile.Parse("go.mod", data, nil)
+	if err != nil {
+		return "", ""
+	}
+	if file.Go != nil {
+		goVer = file.Go.Version
+	}
+	if file.Toolchain != nil {
+		toolchain = file.Toolchain.Name
+	}
+	return goVer, toolchain
 }
 
 func loadModules(ctx context.Context, repo *git.Repository) ([]Module, map[string]ModuleFile, error) {

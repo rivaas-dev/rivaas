@@ -35,8 +35,8 @@ import (
 func TestReviewNavigationAndCancel(t *testing.T) {
 	t.Parallel()
 	view := exampleReview()
-	var choices []string
-	choose := func(_ *nabat.Context, _ string, _ []string, _ string) (string, error) {
+	var choices, currents []string
+	choose := func(_ *nabat.Context, _ string, _ []string, current string) (string, error) {
 		next := []string{
 			"Review release notes",
 			"Highlights",
@@ -50,6 +50,7 @@ func TestReviewNavigationAndCancel(t *testing.T) {
 		}
 		item := next[len(choices)]
 		choices = append(choices, item)
+		currents = append(currents, current)
 		return item, nil
 	}
 	streams, _, out, _ := nabattest.NewIO()
@@ -61,6 +62,14 @@ func TestReviewNavigationAndCancel(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.False(t, ok)
+	assert.Equal(t, []string{
+		"Review release notes",
+		"Highlights",
+		"Module Versions",
+		"Review tag messages",
+		"Review dependency updates",
+		"Continue to confirmation",
+	}, currents)
 	assert.Contains(t, out.String(), "Routes can set a timeout")
 	assert.Contains(t, out.String(), "Tag message available after the dependency commit.")
 	assert.Contains(t, out.String(), "1 dependency commit required")
@@ -100,10 +109,21 @@ func TestSummaryTableAndNarrowFields(t *testing.T) {
 	streams, _, out, _ := nabattest.NewIO()
 	app := nabat.MustNew("forge", nabat.WithIO(streams))
 	c := nabattest.Context(t, app)
-	showSummary(c, exampleReview())
-	assert.Contains(t, out.String(), "Module")
-	assert.Contains(t, out.String(), "Commit + tag")
-	assert.NotContains(t, out.String(), "\r")
+	view := exampleReview()
+	view.Plan.Modules = append(view.Plan.Modules, PlanModule{
+		Path: "rivaas.dev/middleware/methodoverride", Dir: "middleware/methodoverride", Version: "v0.2.0",
+	})
+	view.Bump["rivaas.dev/middleware/methodoverride"] = "minor"
+	showSummary(c, view)
+	assertOutput(t, out.String(), []string{
+		"Module",
+		"Commit + tag",
+		"Planned release. Nothing is tagged yet.",
+		"0 major, 3 minor, 2 patch",
+		"5 planned",
+		"1 planned",
+		"middleware/methodoverride",
+	}, []string{"| Module |", "\r"})
 }
 
 func TestGoDirectiveWarnings(t *testing.T) {
@@ -114,10 +134,15 @@ func TestGoDirectiveWarnings(t *testing.T) {
 	}{
 		{"1.27.0", "1.26", true},
 		{"1.27.0", "1.27", false},
+		{"1.10", "1.9", true},
+		{"1.9", "1.10", false},
 	} {
-		up, err := goIncreased(tc.next, tc.prev)
-		require.NoError(t, err)
-		assert.Equal(t, tc.up, up)
+		t.Run(tc.next+" from "+tc.prev, func(t *testing.T) {
+			t.Parallel()
+			up, err := goIncreased(tc.next, tc.prev)
+			require.NoError(t, err)
+			assert.Equal(t, tc.up, up)
+		})
 	}
 
 	root := gitRepo(t)
@@ -132,7 +157,7 @@ func TestGoDirectiveWarnings(t *testing.T) {
 	info, warnings, err := goLines(context.Background(), repo, modules, files, map[string]string{"rivaas.dev/binding": "v0.9.0"})
 	require.NoError(t, err)
 	assert.Empty(t, info)
-	assert.Equal(t, []string{"Go version  binding requires Go 1.27.0 or later."}, warnings)
+	assert.Equal(t, []string{"Planned Go requirement: 1.27.0 or later (binding)."}, warnings)
 
 	files["rivaas.dev/binding"] = ModuleFile{Path: "rivaas.dev/binding", Dir: "binding", Go: "1.27.0"}
 	writeFile(t, filepath.Join(root, "binding", "go.mod"), "module rivaas.dev/binding\n\ngo 1.27\n")
@@ -150,7 +175,73 @@ func TestGoDirectiveWarnings(t *testing.T) {
 	info, warnings, err = goLines(context.Background(), repo, modules, files, nil)
 	require.NoError(t, err)
 	assert.Empty(t, warnings)
-	assert.Equal(t, []string{"binding requires Go 1.27.0 or later."}, info)
+	assert.Equal(t, []string{"Requires Go 1.27.0 or later: binding."}, info)
+}
+
+func TestGoToolchainIsSeparateFromTheDirective(t *testing.T) {
+	t.Parallel()
+	root := gitRepo(t)
+	writeFile(t, filepath.Join(root, "binding", "go.mod"), "module rivaas.dev/binding\n\ngo 1.26.0\n\ntoolchain go1.26.0\n")
+	writeFile(t, filepath.Join(root, "app", "go.mod"), "module rivaas.dev/app\n\ngo 1.26.0\n\ntoolchain go1.26.0\n")
+	gitAdd(t, root, "add", ".")
+	gitAdd(t, root, "commit", "-m", "base")
+	gitAdd(t, root, "tag", "binding/v0.9.0")
+	gitAdd(t, root, "tag", "app/v0.12.0")
+	writeFile(t, filepath.Join(root, "binding", "go.mod"), "module rivaas.dev/binding\n\ngo 1.26.0\n\ntoolchain go1.27.0\n")
+	writeFile(t, filepath.Join(root, "app", "go.mod"), "module rivaas.dev/app\n\ngo 1.27.0\n\ntoolchain go1.26.0\n")
+	repo, err := git.Open(context.Background(), root)
+	require.NoError(t, err)
+	modules := []PlanModule{
+		{Path: "rivaas.dev/app", Dir: "app"},
+		{Path: "rivaas.dev/binding", Dir: "binding"},
+	}
+	files := map[string]ModuleFile{
+		"rivaas.dev/app":     {Go: "1.27.0"},
+		"rivaas.dev/binding": {Go: "1.26.0"},
+	}
+	info, warnings, err := goLines(context.Background(), repo, modules, files, map[string]string{
+		"rivaas.dev/app": "v0.12.0", "rivaas.dev/binding": "v0.9.0",
+	})
+	require.NoError(t, err)
+	assert.Empty(t, info)
+	assert.Equal(t, []string{
+		"Planned Go requirement: 1.27.0 or later (app).",
+		"Planned toolchain: go1.27.0 (binding).",
+	}, warnings)
+}
+
+func TestNotesPreviewMatchesApprovedMarkdown(t *testing.T) {
+	t.Parallel()
+	view := exampleReview()
+	view.Inventory = append(view.Inventory, releasenotes.InventoryRow{
+		Dir: "middleware/methodoverride", Previous: "v0.1.0", Current: "v0.2.0", Status: "Updated",
+	})
+	streams, _, out, _ := nabattest.NewIO()
+	app := nabat.MustNew("forge", nabat.WithIO(streams))
+	c := nabattest.Context(t, app)
+	err := showNotes(c, &view, func(_ *nabat.Context, _ string, _ []string, current string) (string, error) {
+		if current == "Highlights" {
+			return "Module Versions", nil
+		}
+		return "Back", nil
+	})
+	require.NoError(t, err)
+	assertOutput(t, out.String(), []string{"middleware/methodoverride", "v0.2.0"}, []string{"| Module |"})
+	notes := []string{"| Module | Previous | Current | Status | Changes |"}
+	for _, row := range releasenotes.SortedInventory(exampleDocument().Inventory) {
+		notes = append(notes, row.Dir)
+	}
+	assertOutput(t, view.Plan.Notes, notes, nil)
+}
+
+func assertOutput(t *testing.T, text string, want, absent []string) {
+	t.Helper()
+	for _, item := range want {
+		assert.Contains(t, text, item)
+	}
+	for _, item := range absent {
+		assert.NotContains(t, text, item)
+	}
 }
 
 func TestGoLinesCancelDuringLastRead(t *testing.T) {
@@ -240,8 +331,9 @@ func exampleReview() reviewData {
 			"rivaas.dev/binding": "patch", "rivaas.dev/router": "minor",
 			"rivaas.dev/validation": "patch", "rivaas.dev/app": "minor",
 		},
-		Sections: drafted.Sections,
-		Warnings: drafted.Breaking,
+		Sections:  drafted.Sections,
+		Warnings:  drafted.Breaking,
+		Inventory: doc.Inventory,
 	}
 }
 

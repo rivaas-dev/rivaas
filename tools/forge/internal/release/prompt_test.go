@@ -75,7 +75,7 @@ func TestChooseVersionMinorWithoutTerminal(t *testing.T) {
 	)
 	require.NoError(t, nabattest.Run(t, app, []string{"release"}))
 	assert.Equal(t, "v0.10.0", got)
-	assert.Contains(t, errOut.String(), "binding  v0.9.0 → v0.10.0   minor")
+	assert.NotContains(t, errOut.String(), "v0.9.0 → v0.10.0")
 	assert.NotContains(t, out.String(), "unreleased commits")
 	assert.NotContains(t, out.String(), "option_handling")
 }

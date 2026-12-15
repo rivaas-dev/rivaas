@@ -116,3 +116,97 @@ func TestParseModuleAndHighlights(t *testing.T) {
 	_, err = ParseHighlights(`{"highlights":["See #12"]}`, map[int]bool{12: true})
 	require.NoError(t, err)
 }
+
+func TestCollapseKeepsBreakingAndDropsDirectiveNotes(t *testing.T) {
+	t.Parallel()
+	raw := `{
+		"name": "app",
+		"changes": {
+			"breaking": ["BindStrict was removed."],
+			"features": ["BindStrict was removed."],
+			"enhancements": [],
+			"fixed": [],
+			"documentation": [],
+			"dependencies": ["The module requires Go 1.27.", "Update binding to v0.9.1."]
+		},
+		"migration": []
+	}`
+	mod, err := ParseModule(raw, "app", nil)
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		key  string
+		want []string
+	}{
+		{"breaking", []string{"BindStrict was removed."}},
+		{"features", []string{}},
+		{"dependencies", []string{"Update binding to v0.9.1."}},
+	} {
+		assert.Equal(t, tc.want, mod.Changes[tc.key])
+	}
+
+	kept := DropCopiedHighlights([]string{
+		"BindStrict was removed.",
+		"Context bind methods replace BindStrict.",
+	}, []ModelModule{mod})
+	assert.Equal(t, []string{"Context bind methods replace BindStrict."}, kept)
+}
+
+func TestDirectiveNote(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		line string
+		want bool
+	}{
+		{"The module requires Go 1.27.", true},
+		{"Update the toolchain to go1.27.0.", true},
+		{"The go directive is now 1.27.", true},
+		{"Raise the minimum Go version to 1.27.", true},
+		{"Update binding to v0.9.1.", false},
+		{"The module requires golang.org/x/mod v0.22.0.", false},
+	} {
+		t.Run(tc.line, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tc.want, directiveNote(tc.line))
+		})
+	}
+}
+
+func TestPackDiffKeepsExportedGo(t *testing.T) {
+	t.Parallel()
+	api := "diff --git a/app/bind.go b/app/bind.go\n@@\n-func BindStrict() {\n+func Bind() {\n"
+	later := "diff --git a/app/openapi_state.go b/app/openapi_state.go\n-func (s *openapiState) UIConfig() openapi.UIConfig {\n+func (s *openapiState) UIConfig() openapi.UISnapshot {\n"
+	for _, tc := range []struct {
+		name         string
+		diff         string
+		want, absent []string
+	}{
+		{
+			name:   "tests and sums",
+			diff:   "diff --git a/app/app_test.go b/app/app_test.go\n" + strings.Repeat("+noise\n", 4000) + "diff --git a/app/go.sum b/app/go.sum\n+" + strings.Repeat("h", 200) + "\n" + api,
+			want:   []string{"func Bind", "func BindStrict", "files omitted"},
+			absent: []string{strings.Repeat("h", 80)},
+		},
+		{
+			name:   "large file",
+			diff:   "diff --git a/app/bind.go b/app/bind.go\n" + strings.Repeat("+// comment\n", 3000) + "-func BindStrict() {\n+func Bind() {\n" + later,
+			want:   []string{"BindStrict", "UISnapshot"},
+			absent: []string{"comment"},
+		},
+		{
+			name: "fields do not hide a signature",
+			diff: "diff --git a/app/mcp.go b/app/mcp.go\n" + strings.Repeat("+Field int\n", 3000) + later,
+			want: []string{"UISnapshot"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			packed := packDiff(tc.diff)
+			for _, want := range tc.want {
+				assert.Contains(t, packed, want)
+			}
+			for _, absent := range tc.absent {
+				assert.NotContains(t, packed, absent)
+			}
+		})
+	}
+}

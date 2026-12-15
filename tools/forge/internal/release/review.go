@@ -21,6 +21,8 @@ import (
 	"strings"
 
 	"nabat.dev/nabat"
+
+	"rivaas.dev/tools/forge/internal/releasenotes"
 )
 
 type menuChoose func(c *nabat.Context, title string, items []string, current string) (string, error)
@@ -93,21 +95,72 @@ func review(c *nabat.Context, v *reviewData, choose menuChoose, confirm func(c *
 
 func showSummary(c *nabat.Context, v reviewData) {
 	c.Println("Release Summary · " + v.Plan.ProjectName)
-	c.Println(fmt.Sprintf("%s/%s · %s · %d tags · 1 GitHub draft",
-		v.Plan.Remote, v.Plan.Branch,
-		countNoun(len(v.Plan.Modules), "module", "modules"),
-		len(v.Plan.Modules)+1))
+	c.Println("Planned release. Nothing is tagged yet.")
+	fields := []nabat.Field{
+		{Key: "Project", Value: v.Plan.ProjectName},
+		{Key: "Modules", Value: countNoun(len(v.Plan.Modules), "module", "modules")},
+		{Key: "Bumps", Value: bumpPhrase(v.Bump)},
+		{Key: "Module tags", Value: countNoun(len(v.Plan.Modules), "planned", "planned")},
+		{Key: "Project tag", Value: "1 planned (" + v.Plan.ProjectTag + ")"},
+		{Key: "Dependency updates", Value: countNoun(dependencyModules(v), "module", "modules")},
+		{Key: "Dependency commits", Value: countNoun(dependencyCommits(v), "planned", "planned")},
+	}
+	if len(v.Go) > 0 {
+		fields = append(fields, nabat.Field{Key: "Go", Value: strings.Join(v.Go, " ")})
+	}
+	c.Fields(fields).Print()
 	for _, line := range v.Warnings {
 		c.Warn(line)
 	}
-	for _, line := range v.Info {
-		c.Info(line)
+	releaseTable(c, []string{"Module", "Current", "Next", "Bump", "Action"}, moduleRows(v))
+}
+
+func bumpPhrase(bump map[string]string) string {
+	var major, minor, patch, custom int
+	for _, kind := range bump {
+		switch kind {
+		case "major":
+			major++
+		case "minor":
+			minor++
+		case "patch":
+			patch++
+		default:
+			custom++
+		}
 	}
-	width := c.IO().TerminalWidth()
-	if width > 0 && width < 64 {
-		summaryFields(c, v)
-		return
+	parts := []string{
+		countNoun(major, "major", "major"),
+		countNoun(minor, "minor", "minor"),
+		countNoun(patch, "patch", "patch"),
 	}
+	if custom > 0 {
+		parts = append(parts, countNoun(custom, "custom", "custom"))
+	}
+	return strings.Join(parts, ", ")
+}
+
+func dependencyModules(v reviewData) int {
+	n := 0
+	for _, m := range v.Plan.Modules {
+		if len(m.Requires) > 0 {
+			n++
+		}
+	}
+	return n
+}
+
+func dependencyCommits(v reviewData) int {
+	n := 0
+	for _, m := range v.Plan.Modules {
+		if m.NeedsCommit {
+			n++
+		}
+	}
+	return n
+}
+
+func moduleRows(v reviewData) [][]string {
 	rows := make([][]string, 0, len(v.Plan.Modules))
 	for _, m := range v.Plan.Modules {
 		current := v.Previous[m.Path]
@@ -120,35 +173,32 @@ func showSummary(c *nabat.Context, v reviewData) {
 		}
 		rows = append(rows, []string{m.Dir, current, m.Version, v.Bump[m.Path], action})
 	}
-	c.Table([]string{"Module", "Current", "Next", "Bump", "Action"}, rows,
-		nabat.WithTableBorderTop(false),
-		nabat.WithTableBorderBottom(false),
-		nabat.WithTableBorderLeft(false),
-		nabat.WithTableBorderRight(false),
-		nabat.WithTableBorderHeader(false),
-		nabat.WithTableBorderColumn(false),
-		nabat.WithTableBorderRow(false),
-		nabat.WithTableWrap(true))
+	return rows
 }
 
-func summaryFields(c *nabat.Context, v reviewData) {
-	for _, m := range v.Plan.Modules {
-		current := v.Previous[m.Path]
-		if current == "" {
-			current = "initial"
+// releaseTable uses Nabat's table. A narrow terminal uses fields so a long
+// module name stays readable instead of being cut to an ellipsis.
+func releaseTable(c *nabat.Context, headers []string, rows [][]string) {
+	width := c.IO().TerminalWidth()
+	if width > 0 && width < 64 {
+		for _, row := range rows {
+			fields := make([]nabat.Field, 0, len(headers))
+			for i, header := range headers {
+				value := ""
+				if i < len(row) {
+					value = row[i]
+				}
+				fields = append(fields, nabat.Field{Key: header, Value: value})
+			}
+			c.Fields(fields).Print()
 		}
-		action := "Tag"
-		if m.NeedsCommit {
-			action = "Commit + tag"
-		}
-		c.Fields([]nabat.Field{
-			{Key: "Module", Value: m.Dir},
-			{Key: "Current", Value: current},
-			{Key: "Next", Value: m.Version},
-			{Key: "Bump", Value: v.Bump[m.Path]},
-			{Key: "Action", Value: action},
-		}).Print()
+		return
 	}
+	opts := []nabat.TableOption{nabat.WithTableWrap(true)}
+	if width > 0 {
+		opts = append(opts, nabat.WithTableWidth(width))
+	}
+	c.Table(headers, rows, opts...)
 }
 
 func showNotes(c *nabat.Context, v *reviewData, choose menuChoose) error {
@@ -173,22 +223,57 @@ func showNotes(c *nabat.Context, v *reviewData, choose menuChoose) error {
 			if err = c.Markdown(v.Plan.Notes); err != nil {
 				return err
 			}
-		default:
-			var found bool
-			for _, section := range v.Sections {
-				if section.Title != choice {
-					continue
-				}
-				found = true
-				if err = c.Markdown(section.Markdown); err != nil {
-					return err
-				}
+		case "Module Versions":
+			if len(v.Inventory) > 0 {
+				showInventory(c, v.Inventory)
+				break
 			}
-			if !found {
-				return stop("unknown notes section %s", choice)
+			if err = showSection(c, v.Sections, choice); err != nil {
+				return err
+			}
+		default:
+			if err = showSection(c, v.Sections, choice); err != nil {
+				return err
 			}
 		}
+		current = nextLabel(labels, choice)
 	}
+}
+
+func showSection(c *nabat.Context, sections []releasenotes.Section, choice string) error {
+	for _, section := range sections {
+		if section.Title != choice {
+			continue
+		}
+		return c.Markdown(section.Markdown)
+	}
+	return stop("unknown notes section %s", choice)
+}
+
+func nextLabel(labels []string, choice string) string {
+	for i, label := range labels {
+		if label == choice && i+1 < len(labels) {
+			return labels[i+1]
+		}
+	}
+	return choice
+}
+
+func showInventory(c *nabat.Context, rows []releasenotes.InventoryRow) {
+	sorted := releasenotes.SortedInventory(rows)
+	table := make([][]string, 0, len(sorted))
+	for _, row := range sorted {
+		prev, cur := row.Previous, row.Current
+		if prev == "" {
+			prev = "N/A"
+		}
+		if cur == "" {
+			cur = "N/A"
+		}
+		table = append(table, []string{row.Dir, prev, cur, row.Status})
+	}
+	c.Println("Module Versions")
+	releaseTable(c, []string{"Module", "Previous", "Current", "Status"}, table)
 }
 
 func showTags(c *nabat.Context, v reviewData) error {
@@ -225,15 +310,7 @@ func showDependencies(c *nabat.Context, v reviewData) error {
 			rows = append(rows, []string{path, file.Requires[path], m.Requires[path]})
 		}
 		c.Println("Dependency updates · " + m.Dir + "/go.mod")
-		c.Table([]string{"Requirement", "Current", "Next"}, rows,
-			nabat.WithTableBorderTop(false),
-			nabat.WithTableBorderBottom(false),
-			nabat.WithTableBorderLeft(false),
-			nabat.WithTableBorderRight(false),
-			nabat.WithTableBorderHeader(false),
-			nabat.WithTableBorderColumn(false),
-			nabat.WithTableBorderRow(false),
-			nabat.WithTableWrap(true))
+		releaseTable(c, []string{"Requirement", "Current", "Next"}, rows)
 	}
 	switch n {
 	case 0:

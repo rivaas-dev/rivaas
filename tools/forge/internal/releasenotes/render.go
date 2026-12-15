@@ -130,15 +130,20 @@ func renderHighlights(doc Document) string {
 	return b.String()
 }
 
-func renderInventory(doc Document) string {
-	rows := append([]InventoryRow(nil), doc.Inventory...)
-	sort.Slice(rows, func(i, j int) bool {
-		if rows[i].Group != rows[j].Group {
-			return rows[i].Group < rows[j].Group
+// SortedInventory returns the inventory in the order used by the GitHub table.
+func SortedInventory(rows []InventoryRow) []InventoryRow {
+	sorted := append([]InventoryRow(nil), rows...)
+	sort.Slice(sorted, func(i, j int) bool {
+		if sorted[i].Group != sorted[j].Group {
+			return sorted[i].Group < sorted[j].Group
 		}
-
-		return rows[i].Dir < rows[j].Dir
+		return sorted[i].Dir < sorted[j].Dir
 	})
+	return sorted
+}
+
+func renderInventory(doc Document) string {
+	rows := SortedInventory(doc.Inventory)
 	var b strings.Builder
 	b.WriteString("| Module | Previous | Current | Status | Changes |\n")
 	b.WriteString("| --- | --- | --- | --- | --- |\n")

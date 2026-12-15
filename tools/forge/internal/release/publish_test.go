@@ -35,7 +35,7 @@ import (
 
 func TestEmptySkipsModel(t *testing.T) {
 	t.Parallel()
-	drafted, _, err := releaseNotes(nil, ai.Config{}, nil, nil, nil, nil, nil, nil, nil, nil, releasenotes.Document{ProjectTag: "release-2026.12.10"})
+	drafted, _, err := releaseNotes(nil, ai.Config{}, nil, nil, nil, nil, nil, nil, nil, nil, "", releasenotes.Document{ProjectTag: "release-2026.12.10"})
 	require.NoError(t, err)
 	assert.Contains(t, drafted.Markdown, "No module changes in this release.")
 }

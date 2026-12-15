@@ -22,6 +22,7 @@ import (
 	"io"
 	"regexp"
 	"slices"
+	"sort"
 	"strings"
 
 	"github.com/kaptinlin/jsonschema"
@@ -80,6 +81,8 @@ type PromptModule struct {
 	Commits  string
 	Diff     string
 	Pulls    string
+	// GoNote is the project Go and toolchain summary. It is not a dependency change.
+	GoNote string
 }
 
 // ModulePrompt builds the request for one module.
@@ -89,7 +92,10 @@ func ModulePrompt(marker string, mod PromptModule) string {
 	b.WriteString(strings.TrimSpace(modulePromptText))
 	b.WriteString("\n\n")
 	fmt.Fprintf(&b, "module %s\n%s previous=%s version=%s\nrequires:\n%s\ncommits:\n%s\ndiff:\n%s\npulls:\n%s\n",
-		marker, mod.Name, mod.Previous, mod.Version, mod.Requires, cut(mod.Commits), cut(mod.Diff), mod.Pulls)
+		marker, mod.Name, mod.Previous, mod.Version, mod.Requires, cut(mod.Commits), packDiff(mod.Diff), mod.Pulls)
+	if mod.GoNote != "" {
+		fmt.Fprintf(&b, "go:\n%s\nThe project summary already reports these Go and toolchain changes. Do not repeat them as dependencies or as a separate entry for this module.\n", mod.GoNote)
+	}
 
 	return b.String()
 }
@@ -252,8 +258,67 @@ func fillChanges(changes map[string][]string) (map[string][]string, error) {
 	if len(changes) != len(noteCategories) {
 		return nil, fmt.Errorf("the release notes include an unknown category")
 	}
+	collapseChanges(changes)
 
 	return changes, nil
+}
+
+// collapseChanges keeps the first category for a repeated sentence.
+// Breaking comes first, so it wins over a feature, enhancement, or fix.
+// A go or toolchain directive note is not a dependency update.
+func collapseChanges(changes map[string][]string) {
+	seen := map[string]bool{}
+	for _, key := range noteCategories {
+		kept := make([]string, 0, len(changes[key]))
+		for _, item := range changes[key] {
+			if key == "dependencies" && directiveNote(item) {
+				continue
+			}
+			norm := strings.TrimSpace(item)
+			if seen[norm] {
+				continue
+			}
+			seen[norm] = true
+			kept = append(kept, item)
+		}
+		changes[key] = kept
+	}
+}
+
+func directiveNote(line string) bool {
+	lower := strings.ToLower(line)
+	switch {
+	case strings.Contains(lower, "toolchain"):
+		return true
+	case strings.Contains(lower, "go directive"):
+		return true
+	case strings.Contains(lower, "minimum go"):
+		return true
+	case strings.Contains(lower, "requires go "):
+		return true
+	default:
+		return false
+	}
+}
+
+// DropCopiedHighlights removes a highlight that repeats a module sentence.
+func DropCopiedHighlights(highlights []string, modules []ModelModule) []string {
+	seen := map[string]bool{}
+	for _, mod := range modules {
+		for _, items := range mod.Changes {
+			for _, item := range items {
+				seen[strings.TrimSpace(item)] = true
+			}
+		}
+	}
+	kept := make([]string, 0, len(highlights))
+	for _, line := range highlights {
+		if seen[strings.TrimSpace(line)] {
+			continue
+		}
+		kept = append(kept, line)
+	}
+	return kept
 }
 
 func checkSentences(items []string) error {
@@ -290,6 +355,259 @@ func cut(text string) string {
 	}
 
 	return text[:diffLimit] + "\n[diff truncated]\n"
+}
+
+type diffPart struct {
+	text string
+	rank int
+}
+
+// packDiff keeps exported declaration changes from the unified diff when it
+// is longer than diffLimit. Signatures are written before struct fields so
+// one large file cannot push a later signature out of the budget. Tests,
+// sums, and other files are omitted.
+func packDiff(diff string) string {
+	if len(diff) <= diffLimit {
+		return diff
+	}
+	parts := splitDiffFiles(diff)
+	if len(parts) <= 1 {
+		return cut(diff)
+	}
+	sort.SliceStable(parts, func(i, j int) bool {
+		return parts[i].rank > parts[j].rank
+	})
+	var signatures, fields []string
+	omitted := 0
+	for _, part := range parts {
+		path := diffPath(part.text)
+		switch {
+		case part.rank == 0 || strings.HasSuffix(path, "_test.go"):
+			omitted++
+		case strings.HasSuffix(path, ".go"):
+			sig, field := condenseGo(part.text)
+			if sig == "" && field == "" {
+				omitted++
+				continue
+			}
+			if sig != "" {
+				signatures = append(signatures, sig)
+			}
+			if field != "" {
+				fields = append(fields, field)
+			}
+		case strings.HasSuffix(path, "go.mod"):
+			if text := condenseMod(part.text); text != "" {
+				signatures = append(signatures, text)
+			} else {
+				omitted++
+			}
+		default:
+			omitted++
+		}
+	}
+	var b strings.Builder
+	writePieces(&b, signatures, &omitted)
+	writePieces(&b, fields, &omitted)
+	if omitted > 0 && !strings.Contains(b.String(), "[diff truncated]") {
+		fmt.Fprintf(&b, "[%d files omitted]\n", omitted)
+	}
+	return b.String()
+}
+
+func writePieces(b *strings.Builder, pieces []string, omitted *int) {
+	for _, text := range pieces {
+		room := diffLimit - b.Len()
+		if room < 80 {
+			*omitted++
+			continue
+		}
+		if len(text) > room {
+			b.WriteString(text[:room])
+			b.WriteString("\n[diff truncated]\n")
+			*omitted++
+			continue
+		}
+		b.WriteString(text)
+		if !strings.HasSuffix(text, "\n") {
+			b.WriteByte('\n')
+		}
+	}
+}
+
+func condenseGo(text string) (sigs, fields string) {
+	header, _, _ := strings.Cut(text, "\n")
+	var signatures, fieldLines strings.Builder
+	for line := range strings.SplitSeq(text, "\n") {
+		switch {
+		case signatureLine(line):
+			signatures.WriteString(line)
+			signatures.WriteByte('\n')
+		case fieldLine(line):
+			fieldLines.WriteString(line)
+			fieldLines.WriteByte('\n')
+		}
+	}
+	if signatures.Len() > 0 {
+		sigs = header + "\n" + signatures.String()
+	}
+	if fieldLines.Len() > 0 {
+		fields = header + "\n" + fieldLines.String()
+	}
+	return sigs, fields
+}
+
+func condenseMod(text string) string {
+	if len(text) <= 4000 && !strings.Contains(text, "// indirect") {
+		return text
+	}
+	var b strings.Builder
+	header, _, _ := strings.Cut(text, "\n")
+	b.WriteString(header)
+	b.WriteByte('\n')
+	wrote := false
+	for line := range strings.SplitSeq(text, "\n") {
+		if len(line) == 0 || (line[0] != '+' && line[0] != '-') || strings.HasPrefix(line, "+++") || strings.HasPrefix(line, "---") {
+			continue
+		}
+		if strings.Contains(line, "// indirect") {
+			continue
+		}
+		b.WriteString(line)
+		b.WriteByte('\n')
+		wrote = true
+	}
+	if !wrote {
+		return ""
+	}
+	return b.String()
+}
+
+func changedLine(line string) (string, []string, bool) {
+	if line == "" || (line[0] != '+' && line[0] != '-') || strings.HasPrefix(line, "+++") || strings.HasPrefix(line, "---") {
+		return "", nil, false
+	}
+	body := strings.TrimSpace(line[1:])
+	fields := strings.Fields(body)
+	if len(fields) == 0 {
+		return "", nil, false
+	}
+	return body, fields, true
+}
+
+func signatureLine(line string) bool {
+	body, fields, ok := changedLine(line)
+	if !ok {
+		return false
+	}
+	switch fields[0] {
+	case "func":
+		if len(fields) >= 2 && !strings.HasPrefix(fields[1], "(") && exportedName(fields[1]) {
+			return true
+		}
+		if _, after, found := strings.Cut(body, ")"); found {
+			rest := strings.Fields(after)
+			return len(rest) > 0 && exportedName(rest[0])
+		}
+		return false
+	case "type", "var", "const":
+		return len(fields) >= 2 && exportedName(fields[1])
+	default:
+		return false
+	}
+}
+
+func fieldLine(line string) bool {
+	_, fields, ok := changedLine(line)
+	if !ok || len(fields) < 2 {
+		return false
+	}
+	switch fields[0] {
+	case "func", "type", "var", "const":
+		return false
+	default:
+		return exportedName(fields[0])
+	}
+}
+
+func exportedName(name string) bool {
+	name = strings.TrimLeft(name, "*(")
+	if i := strings.IndexAny(name, "(){;"); i >= 0 {
+		name = name[:i]
+	}
+	if name == "" {
+		return false
+	}
+	return name[0] >= 'A' && name[0] <= 'Z'
+}
+
+func splitDiffFiles(diff string) []diffPart {
+	const marker = "diff --git "
+	if !strings.Contains(diff, marker) {
+		return []diffPart{{text: diff, rank: 1}}
+	}
+	rest := diff[strings.Index(diff, marker):]
+	chunks := strings.Split(rest, "\n"+marker)
+	parts := make([]diffPart, 0, len(chunks))
+	for i, chunk := range chunks {
+		text := chunk
+		if i > 0 {
+			text = marker + chunk
+		}
+		parts = append(parts, diffPart{text: text, rank: rankDiff(text)})
+	}
+	return parts
+}
+
+func rankDiff(text string) int {
+	path := diffPath(text)
+	switch {
+	case strings.HasSuffix(path, ".sum"):
+		return 0
+	case strings.HasSuffix(path, "_test.go"):
+		return 1
+	case strings.HasSuffix(path, ".go") && exportedDiff(text):
+		return 6
+	case strings.HasSuffix(path, ".go"):
+		return 4
+	default:
+		return 2
+	}
+}
+
+func diffPath(text string) string {
+	line, _, _ := strings.Cut(text, "\n")
+	fields := strings.Fields(line)
+	if len(fields) < 4 {
+		return ""
+	}
+	path := fields[3]
+	path = strings.TrimPrefix(path, "b/")
+	return path
+}
+
+func exportedDiff(text string) bool {
+	for line := range strings.SplitSeq(text, "\n") {
+		if !strings.HasPrefix(line, "+") && !strings.HasPrefix(line, "-") {
+			continue
+		}
+		body := strings.TrimSpace(line[1:])
+		if strings.HasPrefix(body, "+++") || strings.HasPrefix(body, "---") {
+			continue
+		}
+		fields := strings.Fields(body)
+		if len(fields) < 2 {
+			continue
+		}
+		switch fields[0] {
+		case "func", "type", "var", "const":
+			name := strings.TrimLeft(fields[1], "*(")
+			if name != "" && name[0] >= 'A' && name[0] <= 'Z' {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // Validate checks model JSON against the schema and the release rules.
