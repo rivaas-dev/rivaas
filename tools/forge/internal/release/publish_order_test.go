@@ -37,6 +37,8 @@ import (
 func TestPublishOrderOneCommit(t *testing.T) {
 	env := newPublishRepo(t)
 	installFakeGo(t, "")
+	logPath := filepath.Join(t.TempDir(), "downloads")
+	t.Setenv("FORGE_TEST_DOWNLOAD_LOG", logPath)
 	var drafted bool
 	err := env.publish(t, env.fullPlan(t), commit.UI{
 		Edit:    func(*nabat.Context, string, string) (string, error) { return "  app: update dependencies\n", nil },
@@ -53,6 +55,10 @@ func TestPublishOrderOneCommit(t *testing.T) {
 	assert.Contains(t, mod, "=> ../binding")
 	names := gitText(t, env.root, "show", "--name-only", "--format=", "app/v0.13.0")
 	assert.NotContains(t, names, "README")
+	downloads := mustRead(t, logPath)
+	assert.Equal(t, 1, strings.Count(downloads, "rivaas.dev/app@v0.13.0"))
+	assert.Equal(t, 1, strings.Count(downloads, "rivaas.dev/binding@v0.9.1"))
+	assert.Equal(t, 1, strings.Count(downloads, "rivaas.dev/router@v0.16.0"))
 }
 
 func TestPublishEditorAndDecline(t *testing.T) {
@@ -92,6 +98,9 @@ func TestPublishUncertainCommit(t *testing.T) {
 func TestPublishKeepsUpstreamTags(t *testing.T) {
 	env := newPublishRepo(t)
 	installFakeGo(t, "")
+	logPath := filepath.Join(t.TempDir(), "downloads")
+	t.Setenv("FORGE_TEST_DOWNLOAD_LOG", logPath)
+	before := gitText(t, env.bare, "tag")
 	plan := env.fullPlan(t)
 	plan.Modules[0].Step = StepDownloaded
 	plan.Modules[1].Step = StepDownloaded
@@ -100,21 +109,32 @@ func TestPublishKeepsUpstreamTags(t *testing.T) {
 		Edit: func(*nabat.Context, string, string) (string, error) { return "", sentinel },
 	}, failDraft(t), failRemove(t))
 	require.Error(t, err)
+	loaded, loadErr := Load(env.state)
+	require.NoError(t, loadErr)
+	assert.Equal(t, StepDownloaded, loaded.Plan.Modules[0].Step)
+	assert.Equal(t, StepDownloaded, loaded.Plan.Modules[1].Step)
 	assert.Equal(t, 1, strings.Count(err.Error(), "binding/v0.9.1"))
 	assert.Equal(t, 1, strings.Count(err.Error(), "router/v0.16.0"))
 	assert.NotContains(t, err.Error(), "app/v0.13.0")
 	assert.NotContains(t, gitText(t, env.root, "tag"), "app/v0.13.0")
+	assert.Equal(t, before, gitText(t, env.bare, "tag"))
+	_, readErr := os.ReadFile(logPath)
+	assert.ErrorIs(t, readErr, os.ErrNotExist)
 }
 
 func TestPublishPostCommitValidation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
 	env := newPublishRepo(t)
 	installFakeGo(t, "")
-	writeHook(t, filepath.Join(env.root, ".git", "hooks", "post-commit"), "#!/bin/sh\nprintf '\\nrequire example.com/extra v1.0.0\\n' >> app/go.mod\ngit add app/go.mod\ngit commit --amend --no-edit --no-verify\n")
-	err := env.publish(t, env.appOnly(t), acceptingUI(), failDraft(t), failRemove(t))
+	count := filepath.Join(t.TempDir(), "hook-runs")
+	writeHook(t, filepath.Join(env.root, ".git", "hooks", "post-commit"), "#!/bin/sh\nprintf 'x\\n' >> "+count+"\nprintf '\\nrequire example.com/extra v1.0.0\\n' >> app/go.mod\ngit add app/go.mod\ngit -c core.hooksPath=/dev/null commit --amend --no-edit --no-verify\n")
+	err := env.publishContext(t, ctx, env.appOnly(t), acceptingUI(), failDraft(t), failRemove(t))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "example.com/extra")
 	assert.NotContains(t, gitText(t, env.root, "tag"), "app/v0.13.0")
 	assert.Contains(t, mustRead(t, filepath.Join(env.root, "app", "go.mod")), "example.com/extra")
+	assert.Equal(t, "x\n", mustRead(t, count))
 }
 
 func TestPublishKnownSHAWhenCheckpointSaveFails(t *testing.T) {
@@ -167,6 +187,8 @@ func TestPublishDownloadAndDraftFailures(t *testing.T) {
 	defer cancel()
 	err := env.publishContext(t, ctx, env.appOnly(t), acceptingUI(), failDraft(t), failRemove(t))
 	require.Error(t, err)
+	assert.Contains(t, err.Error(), "missing from the proxy")
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
 	assert.Contains(t, err.Error(), "app/v0.13.0")
 	assert.Equal(t, 1, strings.Count(err.Error(), "app/v0.13.0"))
 	loaded, loadErr := Load(env.state)
@@ -254,18 +276,25 @@ func (e *publishEnv) publish(t *testing.T, plan Plan, ui commit.UI, draft draftF
 func (e *publishEnv) publishContext(t *testing.T, ctx context.Context, plan Plan, ui commit.UI, draft draftFn, remove func(string) error) error {
 	t.Helper()
 	require.NoError(t, os.RemoveAll(e.state))
+	var steps []Step
+	for i := range plan.Modules {
+		steps = append(steps, plan.Modules[i].Step)
+	}
 	require.NoError(t, Create(e.state, plan))
 	streams, _, out, errOut := nabattest.NewIO()
 	app := nabat.MustNew("forge", nabat.WithIO(streams))
 	c := nabattest.Context(t, app, nabattest.WithContext(ctx))
 	cp, err := Load(e.state)
 	require.NoError(t, err)
-	for i := range plan.Modules {
-		cp.Plan.Modules[i].Step = plan.Modules[i].Step
+	for i := range steps {
+		cp.Plan.Modules[i].Step = steps[i]
 	}
 	require.NoError(t, Save(e.state, &cp))
 	cp, err = Load(e.state)
 	require.NoError(t, err)
+	for i := range steps {
+		require.Equal(t, steps[i], cp.Plan.Modules[i].Step)
+	}
 	// The nabat context carries ctx. publishLoaded reads it from c.
 	err = publishLoaded(c, e.repo, e.state, "token", &cp, e.view(plan), func(context.Context, string) (commit.Message, error) { //nolint:contextcheck // ctx is set on c above
 		return commit.Message{Subject: "update dependencies"}, nil
@@ -329,7 +358,41 @@ func (e *publishEnv) fullPlan(t *testing.T) Plan {
 func installFakeGo(t *testing.T, downloadErr string) {
 	t.Helper()
 	dir := t.TempDir()
-	body := "#!/bin/sh\nset -eu\nif [ \"${1:-} ${2:-}\" = \"mod tidy\" ]; then\n  exit 0\nfi\nif [ \"${1:-} ${2:-}\" = \"mod download\" ]; then\n  spec=\"${4:-}\"\n  path=\"${spec%@*}\"\n  ver=\"${spec#*@}\"\n  if [ -n \"${FORGE_TEST_LOCK_CHECKPOINT:-}\" ]; then\n    chmod 500 \"$FORGE_TEST_LOCK_CHECKPOINT\"\n  fi\n  if [ -n \"${FORGE_TEST_DOWNLOAD_ERROR:-}\" ]; then\n    printf '{\"Path\":\"%s\",\"Version\":\"%s\",\"Error\":\"%s\"}\\n' \"$path\" \"$ver\" \"$FORGE_TEST_DOWNLOAD_ERROR\"\n    exit 0\n  fi\n  printf '{\"Path\":\"%s\",\"Version\":\"%s\"}\\n' \"$path\" \"$ver\"\n  exit 0\nfi\necho \"unexpected go $*\" >&2\nexit 1\n"
+	body := `#!/bin/sh
+set -eu
+case " $* " in
+*" -modcacherw "*) ;;
+*) echo "missing -modcacherw: $*" >&2; exit 1 ;;
+esac
+if [ "${1:-} ${2:-}" = "mod tidy" ]; then
+  exit 0
+fi
+if [ "${1:-} ${2:-}" = "mod download" ]; then
+  spec=""
+  for arg in "$@"; do
+    case "$arg" in
+      *@*) spec=$arg ;;
+    esac
+  done
+  path="${spec%@*}"
+  ver="${spec#*@}"
+  if [ -n "${FORGE_TEST_DOWNLOAD_LOG:-}" ]; then
+    printf '%s\n' "$spec" >> "$FORGE_TEST_DOWNLOAD_LOG"
+  fi
+  if [ -n "${FORGE_TEST_LOCK_CHECKPOINT:-}" ]; then
+    chmod 500 "$FORGE_TEST_LOCK_CHECKPOINT"
+  fi
+  if [ -n "${FORGE_TEST_DOWNLOAD_ERROR:-}" ]; then
+    printf '{"Path":"%s","Version":"%s","Error":"%s"}\n' "$path" "$ver" "$FORGE_TEST_DOWNLOAD_ERROR"
+    echo "proxy stderr" >&2
+    exit 1
+  fi
+  printf '{"Path":"%s","Version":"%s"}\n' "$path" "$ver"
+  exit 0
+fi
+echo "unexpected go $*" >&2
+exit 1
+`
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "go"), []byte(body), 0o755))
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("FORGE_TEST_DOWNLOAD_ERROR", downloadErr)
@@ -365,6 +428,76 @@ func failRemove(t *testing.T) func(string) error {
 		t.Fatal("remove")
 		return nil
 	}
+}
+
+func TestPublishExtraPathStopsBeforeTag(t *testing.T) {
+	env := newPublishRepo(t)
+	installFakeGo(t, "")
+	writeHook(t, filepath.Join(env.root, ".git", "hooks", "pre-commit"), "#!/bin/sh\nprintf 'package app\\n' > app/extra.go\ngit add app/extra.go\n")
+	err := env.publish(t, env.appOnly(t), acceptingUI(), failDraft(t), failRemove(t))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "extra.go")
+	assert.NotContains(t, gitText(t, env.root, "tag"), "app/v0.13.0")
+	assert.Contains(t, gitText(t, env.root, "show", "--name-only", "--format=", "HEAD"), "app/extra.go")
+	assert.Contains(t, mustRead(t, filepath.Join(env.root, "app", "go.mod")), "rivaas.dev/binding v0.9.1")
+	loaded, loadErr := Load(env.state)
+	require.NoError(t, loadErr)
+	assert.Equal(t, StepCommitted, loaded.Plan.Modules[0].Step)
+}
+
+func TestVerifyCommittedModuleRejectsParentAndPaths(t *testing.T) {
+	root := gitRepo(t)
+	writeFile(t, filepath.Join(root, "app", "go.mod"), "module rivaas.dev/app\n\ngo 1.27.0\n")
+	writeFile(t, filepath.Join(root, "app", "app.go"), "package app\n")
+	gitAdd(t, root, "add", ".")
+	gitAdd(t, root, "commit", "-m", "base")
+	base := strings.TrimSpace(gitText(t, root, "rev-parse", "HEAD"))
+	writeFile(t, filepath.Join(root, "app", "go.mod"), "module rivaas.dev/app\n\ngo 1.27.0\n\nrequire rivaas.dev/binding v0.9.1\n")
+	gitAdd(t, root, "add", "app/go.mod")
+	gitAdd(t, root, "commit", "-m", "deps")
+	parent := strings.TrimSpace(gitText(t, root, "rev-parse", "HEAD"))
+	writeFile(t, filepath.Join(root, "app", "go.mod"), "module rivaas.dev/app\n\ngo 1.27.0\n\nrequire rivaas.dev/binding v0.9.2\n")
+	writeFile(t, filepath.Join(root, "app", "extra.go"), "package app\n")
+	gitAdd(t, root, "add", "app/go.mod", "app/extra.go")
+	gitAdd(t, root, "commit", "-m", "both")
+	sha := strings.TrimSpace(gitText(t, root, "rev-parse", "HEAD"))
+	repo, err := git.Open(context.Background(), root)
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name, parent string
+		paths, want  []string
+	}{
+		{"extra path", parent, []string{"app/go.mod"}, []string{"extra.go"}},
+		{"wrong parent", base, []string{"app/go.mod", "app/extra.go"}, []string{"parents", base}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mod := &PlanModule{
+				Dir: "app", CommitPaths: tc.paths,
+				Requires: map[string]string{"rivaas.dev/binding": "v0.9.2"},
+			}
+			err := verifyCommittedModule(context.Background(), repo, mod, sha, tc.parent)
+			require.Error(t, err)
+			for _, text := range tc.want {
+				assert.Contains(t, err.Error(), text)
+			}
+		})
+	}
+	assert.NotContains(t, gitText(t, root, "tag"), "app/")
+}
+
+func TestPushDoesNotFollowUnrelatedTags(t *testing.T) {
+	env := newPublishRepo(t)
+	installFakeGo(t, "")
+	gitAdd(t, env.root, "config", "push.followTags", "true")
+	gitAdd(t, env.root, "tag", "-a", "notes-v1", "-m", "unrelated")
+	err := env.publish(t, env.appOnly(t), acceptingUI(), func(context.Context, string, string, string, string, string) (string, error) {
+		return "https://github.com/rivaas-dev/rivaas/releases/tag/draft", nil
+	}, Remove)
+	require.NoError(t, err)
+	remoteTags := gitText(t, env.bare, "tag")
+	assert.Contains(t, remoteTags, "app/v0.13.0")
+	assert.Contains(t, remoteTags, "release-2026.12.14")
+	assert.NotContains(t, remoteTags, "notes-v1")
 }
 
 func gitText(t *testing.T, dir string, args ...string) string {

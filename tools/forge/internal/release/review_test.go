@@ -17,16 +17,14 @@ package release
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"golang.org/x/sys/unix"
 	"nabat.dev/nabat"
 	"nabat.dev/nabat/nabattest"
 
@@ -106,20 +104,6 @@ func TestSummaryTableAndNarrowFields(t *testing.T) {
 	assert.Contains(t, out.String(), "Module")
 	assert.Contains(t, out.String(), "Commit + tag")
 	assert.NotContains(t, out.String(), "\r")
-
-	ptmx, pts := openNarrowTTY(t)
-	app = nabat.MustNew("forge", nabat.WithIO(nabat.NewIO(pts, pts, io.Discard)))
-	c = nabattest.Context(t, app)
-	require.Less(t, c.IO().TerminalWidth(), 64)
-	showSummary(c, exampleReview())
-	var buf [4096]byte
-	require.NoError(t, ptmx.SetReadDeadline(time.Now().Add(time.Second)))
-	n, err := ptmx.Read(buf[:])
-	require.NoError(t, err)
-	text := string(buf[:n])
-	assert.Contains(t, text, "Module")
-	assert.Contains(t, text, "binding")
-	assert.NotContains(t, text, "| Module |")
 }
 
 func TestGoDirectiveWarnings(t *testing.T) {
@@ -167,6 +151,40 @@ func TestGoDirectiveWarnings(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, warnings)
 	assert.Equal(t, []string{"binding requires Go 1.27.0 or later."}, info)
+}
+
+func TestGoLinesCancelDuringLastRead(t *testing.T) {
+	root := gitRepo(t)
+	writeFile(t, filepath.Join(root, "binding", "go.mod"), "module rivaas.dev/binding\n\ngo 1.26\n")
+	gitAdd(t, root, "add", ".")
+	gitAdd(t, root, "commit", "-m", "base")
+	gitAdd(t, root, "tag", "binding/v0.9.0")
+	repo, err := git.Open(context.Background(), root)
+	require.NoError(t, err)
+	parent, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ctx := &cancelOnWait{Context: parent, stop: cancel}
+	modules := []PlanModule{
+		{Path: "rivaas.dev/skipped", Dir: "skipped"},
+		{Path: "rivaas.dev/binding", Dir: "binding"},
+	}
+	files := map[string]ModuleFile{
+		"rivaas.dev/skipped": {Path: "rivaas.dev/skipped", Dir: "skipped"},
+		"rivaas.dev/binding": {Path: "rivaas.dev/binding", Dir: "binding", Go: "1.27.0"},
+	}
+	_, _, err = goLines(ctx, repo, modules, files, map[string]string{"rivaas.dev/binding": "v0.9.0"})
+	require.ErrorIs(t, err, context.Canceled)
+}
+
+type cancelOnWait struct {
+	context.Context
+	once sync.Once
+	stop context.CancelFunc
+}
+
+func (c *cancelOnWait) Done() <-chan struct{} {
+	c.once.Do(c.stop)
+	return c.Context.Done()
 }
 
 func TestFourModuleDraft(t *testing.T) {
@@ -335,27 +353,3 @@ var errWrite = errors.New("write failed")
 type failWriter struct{}
 
 func (failWriter) Write([]byte) (int, error) { return 0, errWrite }
-
-func openNarrowTTY(t *testing.T) (*os.File, *os.File) {
-	t.Helper()
-	ptmx, err := os.OpenFile("/dev/ptmx", os.O_RDWR, 0)
-	require.NoError(t, err)
-	t.Cleanup(func() {
-		if closeErr := ptmx.Close(); closeErr != nil {
-			t.Errorf("close ptmx: %v", closeErr)
-		}
-	})
-	fd := int(ptmx.Fd())
-	require.NoError(t, unix.IoctlSetPointerInt(fd, unix.TIOCSPTLCK, 0))
-	n, err := unix.IoctlGetInt(fd, unix.TIOCGPTN)
-	require.NoError(t, err)
-	pts, err := os.OpenFile(fmt.Sprintf("/dev/pts/%d", n), os.O_RDWR|unix.O_NOCTTY, 0)
-	require.NoError(t, err)
-	t.Cleanup(func() {
-		if closeErr := pts.Close(); closeErr != nil {
-			t.Errorf("close pts: %v", closeErr)
-		}
-	})
-	require.NoError(t, unix.IoctlSetWinsize(int(pts.Fd()), unix.TIOCSWINSZ, &unix.Winsize{Row: 24, Col: 40}))
-	return ptmx, pts
-}

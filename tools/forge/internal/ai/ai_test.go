@@ -113,6 +113,44 @@ func TestXAIResponsesEndpoint(t *testing.T) {
 	assert.NotContains(t, text, secret)
 }
 
+func TestOpenAIChatModelOmitsEffort(t *testing.T) {
+	var sawEffort bool
+	var called bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		called = true
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		var payload struct {
+			Reasoning json.RawMessage `json:"reasoning"`
+		}
+		if err = json.Unmarshal(body, &payload); err != nil {
+			t.Error(err)
+			return
+		}
+		if len(payload.Reasoning) > 0 && string(payload.Reasoning) != "null" {
+			sawEffort = true
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if _, err = io.WriteString(w, responsesBody); err != nil {
+			t.Error(err)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	_, err := Generate(t.Context(), testConfig(srv, Config{
+		Provider: "openai",
+		Model:    "gpt-4",
+		APIKey:   "k",
+		Effort:   EffortLow,
+	}), "prompt")
+	require.NoError(t, err)
+	assert.True(t, called)
+	assert.False(t, sawEffort)
+}
+
 func TestGenerateScrubsKey(t *testing.T) {
 	const secret = "super-secret-key"
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

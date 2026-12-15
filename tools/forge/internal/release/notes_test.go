@@ -16,8 +16,12 @@ package release
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -54,18 +58,23 @@ func TestDraftReleaseCountsAndHighlightFailure(t *testing.T) {
 	var gathers, notes int
 	var pullID, genID string
 	var genHasDeadline bool
+	var efforts, tasks []string
+	cfg := ai.Config{Provider: "xai", Model: "grok-4.7"}
 	pulls := scriptedPulls{fn: func(ctx context.Context, _ string) ([]github.Pull, error) {
 		gathers++
 		pullID = fmt.Sprintf("%p", ctx)
 		return []github.Pull{{Number: 12, Title: "add a sentinel", Author: "ada", URL: "https://github.com/rivaas-dev/rivaas/pull/12", Association: "FIRST_TIME_CONTRIBUTOR", Labels: []string{"feature"}}}, nil
 	}}
-	gen := func(ctx context.Context, _ ai.Config, prompt string) (string, error) {
+	gen := func(ctx context.Context, got ai.Config, prompt string) (string, error) {
 		notes++
 		genID = fmt.Sprintf("%p", ctx)
 		_, genHasDeadline = ctx.Deadline()
+		efforts = append(efforts, got.Effort)
 		if strings.Contains(prompt, "RIVAAS_TASK=release-highlights") {
+			tasks = append(tasks, "release-highlights")
 			return "", errors.New("highlights failed")
 		}
+		tasks = append(tasks, "release-notes")
 		name := "binding"
 		for _, mod := range modules {
 			if strings.Contains(prompt, "\n"+mod.Dir+" previous=") {
@@ -78,10 +87,12 @@ func TestDraftReleaseCountsAndHighlightFailure(t *testing.T) {
 	app := nabat.MustNew("forge", nabat.WithIO(streams))
 	c := nabattest.Context(t, app)
 	one := map[string][]string{"rivaas.dev/binding": {"0123456789abcdef0123456789abcdef01234567"}}
-	_, _, err = draftRelease(c, ai.Config{}, repo, modules[:1], nil, one, nil, nil, noteCats(), nil, releasenotes.Document{}, pulls, gen)
+	_, _, err = draftRelease(c, cfg, repo, modules[:1], nil, one, nil, nil, noteCats(), nil, releasenotes.Document{}, pulls, gen)
 	require.Error(t, err)
 	assert.Equal(t, 1, gathers)
 	assert.Equal(t, 2, notes)
+	assert.Equal(t, []string{"release-notes", "release-highlights"}, tasks)
+	assert.Equal(t, []string{ai.EffortLow, ai.EffortLow}, efforts)
 	assert.NotContains(t, errOut.String(), "Generated release note drafts")
 	assert.Contains(t, errOut.String(), "1 module")
 	assert.NotContains(t, errOut.String(), "\r")
@@ -91,15 +102,19 @@ func TestDraftReleaseCountsAndHighlightFailure(t *testing.T) {
 	assert.NotEqual(t, pullID, genID)
 
 	gathers, notes = 0, 0
+	efforts, tasks = nil, nil
 	pulls.fn = func(ctx context.Context, _ string) ([]github.Pull, error) {
 		gathers++
 		return []github.Pull{{Number: 12, Title: "add a sentinel", Author: "ada", URL: "https://github.com/rivaas-dev/rivaas/pull/12", Association: "FIRST_TIME_CONTRIBUTOR", Labels: []string{"feature"}}}, nil
 	}
-	gen = func(_ context.Context, _ ai.Config, prompt string) (string, error) {
+	gen = func(_ context.Context, got ai.Config, prompt string) (string, error) {
 		notes++
+		efforts = append(efforts, got.Effort)
 		if strings.Contains(prompt, "RIVAAS_TASK=release-highlights") {
+			tasks = append(tasks, "release-highlights")
 			return `{"highlights":["Routes can set a timeout."]}`, nil
 		}
+		tasks = append(tasks, "release-notes")
 		name := "binding"
 		for _, mod := range modules {
 			if strings.Contains(prompt, "\n"+mod.Dir+" previous=") {
@@ -115,10 +130,12 @@ func TestDraftReleaseCountsAndHighlightFailure(t *testing.T) {
 	for _, mod := range modules {
 		shas[mod.Path] = []string{"0123456789abcdef0123456789abcdef01234567"}
 	}
-	drafted, _, err := draftRelease(c, ai.Config{}, repo, modules, nil, shas, nil, nil, noteCats(), nil, releasenotes.Document{}, pulls, gen)
+	drafted, _, err := draftRelease(c, cfg, repo, modules, nil, shas, nil, nil, noteCats(), nil, releasenotes.Document{}, pulls, gen)
 	require.NoError(t, err)
 	assert.Equal(t, 4, gathers)
 	assert.Equal(t, 5, notes)
+	assert.Equal(t, []string{"release-notes", "release-notes", "release-notes", "release-notes", "release-highlights"}, tasks)
+	assert.Equal(t, []string{ai.EffortLow, ai.EffortLow, ai.EffortLow, ai.EffortLow, ai.EffortLow}, efforts)
 	assert.Contains(t, errOut.String(), "Generated release note drafts")
 	assert.NotEmpty(t, drafted.Markdown)
 	assert.NotContains(t, drafted.Markdown, "edit ")
@@ -189,6 +206,60 @@ func TestRequestNotesClassifiesDeadline(t *testing.T) {
 	sentence := noteFailure(context.Background(), classified, "the release notes request for app timed out after 3m0s", "release notes for app")
 	assert.Contains(t, sentence.Error(), "timed out after")
 	assert.ErrorIs(t, sentence, context.DeadlineExceeded)
+}
+
+func TestRequestNotesSendsLowEffort(t *testing.T) {
+	var efforts, tasks []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		var payload struct {
+			Reasoning struct {
+				Effort string `json:"effort"`
+			} `json:"reasoning"`
+		}
+		if err = json.Unmarshal(body, &payload); err != nil {
+			t.Error(err)
+			return
+		}
+		efforts = append(efforts, payload.Reasoning.Effort)
+		text := string(body)
+		switch {
+		case strings.Contains(text, "RIVAAS_TASK=release-highlights"):
+			tasks = append(tasks, "release-highlights")
+		case strings.Contains(text, "RIVAAS_TASK=release-notes"):
+			tasks = append(tasks, "release-notes")
+		default:
+			tasks = append(tasks, "other")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if _, err = io.WriteString(w, `{"id":"resp_test","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}]}`); err != nil {
+			t.Error(err)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	cfg := ai.Config{
+		Provider: "xai",
+		Model:    "grok-4.7",
+		APIKey:   "k",
+		HTTP:     srv.Client(),
+		BaseURL:  srv.URL + "/v1",
+	}
+	for i, tc := range []struct {
+		prompt, task string
+	}{
+		{"RIVAAS_TASK=release-notes\nbinding", "release-notes"},
+		{"RIVAAS_TASK=release-highlights\nsummary", "release-highlights"},
+	} {
+		got, err := requestNotes(context.Background(), cfg, tc.prompt, ai.Generate)
+		require.NoError(t, err)
+		assert.Equal(t, "ok", got)
+		assert.Equal(t, tc.task, tasks[i])
+		assert.Equal(t, "low", efforts[i])
+	}
 }
 
 func TestHighlightNumberFailsBothPasses(t *testing.T) {

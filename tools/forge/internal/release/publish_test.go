@@ -162,7 +162,7 @@ func TestDownloadUsesModDownload(t *testing.T) {
 		return []byte(`{"Path":"rivaas.dev/errors","Version":"v0.8.0"}`), nil
 	}, 1, 0)
 	require.NoError(t, err)
-	assert.Equal(t, []string{"mod", "download", "-json", "rivaas.dev/errors@v0.8.0"}, got)
+	assert.Equal(t, []string{"mod", "download", "-modcacherw", "-json", "rivaas.dev/errors@v0.8.0"}, got)
 }
 
 type failCommit struct {

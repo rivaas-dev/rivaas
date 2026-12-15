@@ -108,7 +108,6 @@ func TestReviewAndPublishApproval(t *testing.T) {
 }
 
 func TestReviewAndPublishCancelBeforeCheckpoint(t *testing.T) {
-	t.Setenv("GH_TOKEN", "dummy")
 	_, repo, head := syncedRepo(t)
 	state, err := repo.ReleaseState(context.Background())
 	require.NoError(t, err)
@@ -116,13 +115,20 @@ func TestReviewAndPublishCancelBeforeCheckpoint(t *testing.T) {
 		Remote: "origin", Branch: "main", Head: head,
 		ProjectTag: "release-2026.12.14", ProjectName: "Rivaas 2026.12.14",
 	}}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	prev := lookupToken
+	lookupToken = func() (string, error) {
+		cancel()
+		return "dummy", nil
+	}
+	t.Cleanup(func() { lookupToken = prev })
 	streams, _, _, _ := nabattest.NewIO()
 	app := nabat.MustNew("forge", nabat.WithIO(streams))
-	c := nabattest.Context(t, app)
-	err = reviewAndPublish(c, repo, state, view, func(*nabat.Context, string, []string, string) (string, error) {
+	c := nabattest.Context(t, app, nabattest.WithContext(ctx))
+	err = reviewAndPublish(c, repo, state, view, func(*nabat.Context, string, []string, string) (string, error) { //nolint:contextcheck // ctx is set on c above
 		return "Continue to confirmation", nil
-	}, func(nc *nabat.Context) (bool, error) {
-		nc.SetContext(&errOnCall{Context: context.Background(), at: 3})
+	}, func(*nabat.Context) (bool, error) {
 		return true, nil
 	}, nil, commit.UI{}, func(context.Context, string, string, string, string, string) (string, error) {
 		t.Fatal("draft")
@@ -132,21 +138,10 @@ func TestReviewAndPublishCancelBeforeCheckpoint(t *testing.T) {
 		return nil
 	})
 	require.ErrorIs(t, err, context.Canceled)
+	var exit *ExitError
+	assert.False(t, errors.As(err, &exit))
 	assert.NotContains(t, err.Error(), "release was not confirmed")
 	assert.False(t, Exists(state))
-}
-
-type errOnCall struct {
-	context.Context
-	n, at int
-}
-
-func (e *errOnCall) Err() error {
-	e.n++
-	if e.n >= e.at {
-		return context.Canceled
-	}
-	return nil
 }
 
 func runApproval(t *testing.T, repo *git.Repository, state string, view reviewData, choice string, confirm func(*nabat.Context) (bool, error)) error {
@@ -166,6 +161,82 @@ func runApprovalContext(t *testing.T, ctx context.Context, repo *git.Repository,
 		t.Fatal("draft")
 		return "", nil
 	}, Remove)
+}
+
+func TestReviewAndPublishCanceledBeforeReview(t *testing.T) {
+	_, repo, head := syncedRepo(t)
+	state, err := repo.ReleaseState(context.Background())
+	require.NoError(t, err)
+	view := reviewData{Plan: Plan{
+		Remote: "origin", Branch: "main", Head: head,
+		ProjectTag: "release-2026.12.14", ProjectName: "Rivaas 2026.12.14",
+	}}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	streams, _, _, _ := nabattest.NewIO()
+	app := nabat.MustNew("forge", nabat.WithIO(streams))
+	c := nabattest.Context(t, app, nabattest.WithContext(ctx))
+	err = reviewAndPublish(c, repo, state, view, func(*nabat.Context, string, []string, string) (string, error) {
+		t.Fatal("menu")
+		return "", nil
+	}, func(*nabat.Context) (bool, error) {
+		t.Fatal("confirm")
+		return false, nil
+	}, nil, commit.UI{}, func(context.Context, string, string, string, string, string) (string, error) {
+		t.Fatal("draft")
+		return "", nil
+	}, func(string) error {
+		t.Fatal("remove")
+		return nil
+	})
+	require.ErrorIs(t, err, context.Canceled)
+	assert.False(t, Exists(state))
+}
+
+func TestReviewRejectsRemoteChangedAfterConfirm(t *testing.T) {
+	t.Setenv("GH_TOKEN", "dummy")
+	t.Setenv("GITHUB_TOKEN", "dummy")
+	t.Setenv("GH_PATH", filepath.Join(t.TempDir(), "gh"))
+	root, repo, head := syncedRepo(t)
+	state, err := repo.ReleaseState(context.Background())
+	require.NoError(t, err)
+	view := reviewData{Plan: Plan{
+		Remote: "origin", Branch: "main", Head: head,
+		ProjectTag: "release-2026.12.14", ProjectName: "Rivaas 2026.12.14",
+	}}
+	var after string
+	prev := lookupToken
+	lookupToken = func() (string, error) {
+		gitAdd(t, root, "remote", "set-url", "origin", "git@github.com:rivaas-dev/rivaas.git")
+		gitAdd(t, root, "remote", "set-url", "--push", "origin", "git@github.com:fork/rivaas.git")
+		var remErr error
+		after, remErr = repo.Remotes(context.Background())
+		require.NoError(t, remErr)
+		return "dummy", nil
+	}
+	t.Cleanup(func() { lookupToken = prev })
+	streams, _, _, _ := nabattest.NewIO()
+	app := nabat.MustNew("forge", nabat.WithIO(streams))
+	c := nabattest.Context(t, app)
+	err = reviewAndPublish(c, repo, state, view, func(*nabat.Context, string, []string, string) (string, error) {
+		return "Continue to confirmation", nil
+	}, func(*nabat.Context) (bool, error) {
+		return true, nil
+	}, nil, commit.UI{}, func(context.Context, string, string, string, string, string) (string, error) {
+		t.Fatal("draft")
+		return "", nil
+	}, func(string) error {
+		t.Fatal("remove")
+		return nil
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "origin is not an ssh remote")
+	assert.False(t, Exists(state))
+	text, textErr := repo.Remotes(context.Background())
+	require.NoError(t, textErr)
+	assert.Equal(t, after, text)
+	assert.Contains(t, text, "git@github.com:rivaas-dev/rivaas.git")
+	assert.Contains(t, text, "git@github.com:fork/rivaas.git")
 }
 
 func syncedRepo(t *testing.T) (string, *git.Repository, string) {

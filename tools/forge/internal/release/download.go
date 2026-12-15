@@ -18,15 +18,18 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
+	"strings"
 	"time"
 )
 
 const downloadTries = 12
 
-// Download fetches module@version with go mod download -json.
+// Download fetches module@version with go mod download -modcacherw -json.
+// The private module cache is writable so cleanup can remove it.
 func Download(ctx context.Context, module, version string) error {
 	return download(ctx, module, version, execGo, downloadTries, 5*time.Second)
 }
@@ -37,7 +40,7 @@ func download(ctx context.Context, module, version string, run goRunner, tries i
 	if tries < 1 {
 		tries = 1
 	}
-	args := []string{"mod", "download", "-json", module + "@" + version}
+	args := []string{"mod", "download", "-modcacherw", "-json", module + "@" + version}
 	var last error
 	for attempt := range tries {
 		if attempt > 0 && wait > 0 {
@@ -123,7 +126,7 @@ func execGo(ctx context.Context, args []string) (out []byte, err error) {
 			err = rmErr
 		}
 	}()
-	//nolint:gosec // G204: args are go mod download -json module@version
+	//nolint:gosec // G204: args are go mod download -modcacherw -json module@version
 	cmd := exec.CommandContext(ctx, "go", args...)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(),
@@ -132,10 +135,54 @@ func execGo(ctx context.Context, args []string) (out []byte, err error) {
 		"GOSUMDB=sum.golang.org",
 		"GOMODCACHE="+cache,
 	)
-	out, err = cmd.Output()
-	if err != nil {
-		return nil, fmt.Errorf("go mod download: %w", err)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	runErr := cmd.Run()
+	if runErr != nil {
+		if ctx.Err() != nil && !errors.Is(runErr, ctx.Err()) {
+			runErr = fmt.Errorf("%w: %w", ctx.Err(), runErr)
+		}
+		detail := downloadFailureDetail(stdout.Bytes(), stderr.Bytes())
+		if detail == "" {
+			return nil, fmt.Errorf("go mod download: %w", runErr)
+		}
+		return nil, fmt.Errorf("go mod download: %w: %s", runErr, detail)
 	}
 
-	return out, nil
+	return stdout.Bytes(), nil
+}
+
+// downloadFailureDetail reads a proxy Error from stdout. Invalid or empty
+// JSON falls back to stderr. A nonzero exit is never success.
+func downloadFailureDetail(stdout, stderr []byte) string {
+	dec := json.NewDecoder(bytes.NewReader(stdout))
+	var messages []string
+	parsed := false
+	for dec.More() {
+		var row struct {
+			Error string
+		}
+		if err := dec.Decode(&row); err != nil {
+			parsed = false
+			messages = nil
+			break
+		}
+		parsed = true
+		if row.Error != "" {
+			messages = append(messages, row.Error)
+		}
+	}
+	if parsed && len(messages) > 0 {
+		return strings.Join(messages, "; ")
+	}
+	if text := strings.TrimSpace(string(stderr)); text != "" {
+		return text
+	}
+	if !parsed {
+		if text := strings.TrimSpace(string(stdout)); text != "" {
+			return text
+		}
+	}
+	return ""
 }

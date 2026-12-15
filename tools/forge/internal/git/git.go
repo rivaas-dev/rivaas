@@ -107,6 +107,9 @@ func (r *Repository) exec(ctx context.Context, stdin io.Reader, args ...string) 
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	err := cmd.Run()
+	if err != nil && ctx.Err() != nil && !errors.Is(err, ctx.Err()) {
+		err = fmt.Errorf("%w: %w", ctx.Err(), err)
+	}
 
 	return stdout.Bytes(), stderr.Bytes(), err
 }
@@ -287,8 +290,9 @@ func (r *Repository) AnnotatedTag(ctx context.Context, name, sha, message string
 }
 
 // PushAtomic pushes refspecs in one atomic push.
+// --no-follow-tags keeps push.followTags from adding other reachable tags.
 func (r *Repository) PushAtomic(ctx context.Context, remote string, refspecs []string) error {
-	args := append([]string{"push", "--atomic", remote}, refspecs...)
+	args := append([]string{"push", "--atomic", "--no-follow-tags", remote}, refspecs...)
 	_, err := r.run(ctx, nil, args...)
 
 	return err
@@ -335,6 +339,72 @@ func (r *Repository) RemotePeeled(ctx context.Context, remote, tag string) (stri
 	}
 
 	return tagObject, commit, nil
+}
+
+// RemoteNames lists remote names.
+func (r *Repository) RemoteNames(ctx context.Context) ([]string, error) {
+	out, err := r.run(ctx, nil, "remote")
+	if err != nil {
+		return nil, err
+	}
+	text := strings.TrimSpace(string(out))
+	if text == "" {
+		return nil, nil
+	}
+	return strings.Split(text, "\n"), nil
+}
+
+// RemoteURLs lists fetch URLs, or push URLs when push is set.
+// The first fetch URL is the selected fetch target.
+func (r *Repository) RemoteURLs(ctx context.Context, name string, push bool) ([]string, error) {
+	args := []string{"remote", "get-url"}
+	if push {
+		args = append(args, "--push")
+	}
+	args = append(args, "--all", name)
+	out, err := r.run(ctx, nil, args...)
+	if err != nil {
+		return nil, err
+	}
+	text := strings.TrimSpace(string(out))
+	if text == "" {
+		return nil, nil
+	}
+	return strings.Split(text, "\n"), nil
+}
+
+// CommitParents returns the parent SHAs of rev. The commit itself is omitted.
+func (r *Repository) CommitParents(ctx context.Context, rev string) ([]string, error) {
+	out, err := r.run(ctx, nil, "rev-list", "--parents", "-n", "1", rev)
+	if err != nil {
+		return nil, err
+	}
+	fields := strings.Fields(strings.TrimSpace(string(out)))
+	if len(fields) == 0 {
+		return nil, fmt.Errorf("git rev-list returned no commit")
+	}
+	return fields[1:], nil
+}
+
+// DiffTreePaths lists paths changed between parent and sha.
+// Rename detection is off, and names are separated by NUL.
+func (r *Repository) DiffTreePaths(ctx context.Context, parent, sha string) ([]string, error) {
+	out, err := r.run(ctx, nil, "diff-tree", "--no-commit-id", "--name-only", "--no-renames", "-r", "-z", parent, sha)
+	if err != nil {
+		return nil, err
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	parts := bytes.Split(out, []byte{0})
+	paths := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if len(part) == 0 {
+			continue
+		}
+		paths = append(paths, string(part))
+	}
+	return paths, nil
 }
 
 // Remotes returns `git remote -v`.

@@ -413,7 +413,7 @@ func Restore(modPath string, mod []byte, sumPath string, sum []byte, sumExisted 
 
 func runTidy(ctx context.Context, dir string, extra []string) error {
 	//nolint:gosec // G204: tidy arguments are fixed
-	cmd := exec.CommandContext(ctx, "go", "mod", "tidy")
+	cmd := exec.CommandContext(ctx, "go", "mod", "tidy", "-modcacherw")
 	cmd.Dir = dir
 	env := os.Environ()
 	filtered := env[:0]

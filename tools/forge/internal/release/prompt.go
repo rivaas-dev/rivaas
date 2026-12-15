@@ -45,7 +45,7 @@ func (v versionChoice) String() string {
 func chooseVersion(c *nabat.Context, dir, modulePath, latest string, messages, reasons []string, index, total int) (string, string, error) {
 	offered, err := Offered(latest, modulePath)
 	if err != nil {
-		return "", "", stop("%s", err.Error())
+		return "", "", stop("%w", err)
 	}
 	choices := make([]versionChoice, 0, len(offered)+1)
 	var fallback versionChoice
@@ -67,22 +67,22 @@ func chooseVersion(c *nabat.Context, dir, modulePath, latest string, messages, r
 		nabat.WithSelectField(&choice, "Select next version", "", choices, fallback),
 	)
 	if err != nil {
-		return "", "", stop("%s", err.Error())
+		return "", "", stop("%w", err)
 	}
 	version := choice.Version
 	kind := choice.Kind
 	if choice.Kind == "custom" {
 		raw, inputErr := c.TextInput("Version")
 		if inputErr != nil {
-			return "", "", stop("%s", inputErr.Error())
+			return "", "", stop("%w", inputErr)
 		}
 		version, err = ValidateCustom(raw, latest, modulePath)
 		if err != nil {
-			return "", "", stop("%s", err.Error())
+			return "", "", stop("%w", err)
 		}
 		kind = "custom"
 	} else if _, err = ValidateCustom(version, latest, modulePath); err != nil {
-		return "", "", stop("%s", err.Error())
+		return "", "", stop("%w", err)
 	}
 	prev := latest
 	if prev == "" {

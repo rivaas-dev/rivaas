@@ -53,6 +53,9 @@ type pullLister interface {
 func requestNotes(ctx context.Context, cfg ai.Config, prompt string, gen func(context.Context, ai.Config, string) (string, error)) (string, error) {
 	req, cancel := context.WithTimeout(ctx, ai.Timeout)
 	defer cancel()
+	// cfg is a copy. Release notes and highlights both use low effort.
+	// Providers that cannot accept it keep their adapter's current behavior.
+	cfg.Effort = ai.EffortLow
 	raw, err := gen(req, cfg, commit.Redact(prompt))
 	return raw, classifyRequest(ctx, req, err)
 }

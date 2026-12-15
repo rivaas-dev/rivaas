@@ -93,8 +93,14 @@ func Run(c *nabat.Context, cfg ai.Config, repo *git.Repository) error {
 	return reviewAndPublish(c, repo, state, view, formChoose, typedConfirm, gen, commit.UI{}, githubDraft, Remove)
 }
 
+// lookupToken is github.Token. Tests replace it to cancel at the token boundary.
+var lookupToken = github.Token
+
 func reviewAndPublish(c *nabat.Context, repo *git.Repository, state string, view reviewData, choose menuChoose, confirm func(*nabat.Context) (bool, error), gen commit.Generator, ui commit.UI, draft draftFn, remove func(string) error) error {
 	ctx := c.Context()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	showSummary(c, view)
 	ok, err := review(c, &view, choose, confirm)
 	if err != nil {
@@ -109,9 +115,15 @@ func reviewAndPublish(c *nabat.Context, repo *git.Repository, state string, view
 	if err = recheck(ctx, repo, view.Plan); err != nil {
 		return err
 	}
-	token, err := github.Token()
+	token, err := lookupToken()
 	if err != nil {
 		return stop("%w", err)
+	}
+	if err = c.Context().Err(); err != nil {
+		return err
+	}
+	if err = ConfirmRemote(ctx, repo, view.Plan.Remote); err != nil {
+		return err
 	}
 	if err = c.Context().Err(); err != nil {
 		return err
@@ -252,6 +264,9 @@ func planRelease(c *nabat.Context, cfg ai.Config, repo *git.Repository, remote, 
 	if goErr != nil {
 		return reviewData{}, goErr
 	}
+	if err = ctx.Err(); err != nil {
+		return reviewData{}, err
+	}
 	warnings = append(warnings, goWarns...)
 	plan := Plan{
 		Remote:      remote,
@@ -300,11 +315,11 @@ func releaseNotes(c *nabat.Context, cfg ai.Config, repo *git.Repository, modules
 }
 
 func goLines(ctx context.Context, repo *git.Repository, modules []PlanModule, byPath map[string]ModuleFile, latest map[string]string) ([]string, []string, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, nil, err
-	}
 	var info, warnings []string
 	for _, mod := range modules {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
 		file := byPath[mod.Path]
 		if file.Go == "" {
 			continue
@@ -314,11 +329,11 @@ func goLines(ctx context.Context, repo *git.Repository, modules []PlanModule, by
 			info = append(info, mod.Dir+" requires Go "+file.Go+" or later.")
 			continue
 		}
-		if ctx.Err() != nil {
-			return nil, nil, ctx.Err()
+		blob, blobErr := repo.Blob(ctx, mod.Dir+"/"+prev, filepath.Join(mod.Dir, "go.mod"))
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
 		}
-		blob, err := repo.Blob(ctx, mod.Dir+"/"+prev, filepath.Join(mod.Dir, "go.mod"))
-		if err != nil {
+		if blobErr != nil {
 			continue
 		}
 		parsed, parseErr := modfile.Parse("go.mod", blob, nil)
@@ -334,17 +349,20 @@ func goLines(ctx context.Context, repo *git.Repository, modules []PlanModule, by
 			warnings = append(warnings, "Go version  "+mod.Dir+" requires Go "+file.Go+" or later.")
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
 	return info, warnings, nil
 }
 
 func loadModules(ctx context.Context, repo *git.Repository) ([]Module, map[string]ModuleFile, error) {
 	deleted, err := repo.Deleted(ctx)
 	if err != nil {
-		return nil, nil, stop("%s", err.Error())
+		return nil, nil, stop("%w", err)
 	}
 	dirs, err := discover.Publishable(repo.Root(), deleted)
 	if err != nil {
-		return nil, nil, stop("%s", err.Error())
+		return nil, nil, stop("%w", err)
 	}
 	mods := make([]Module, 0, len(dirs))
 	byPath := map[string]ModuleFile{}
@@ -394,15 +412,15 @@ func changes(ctx context.Context, repo *git.Repository, mods []Module, tags []st
 		spec := moduleRange(mod.Dir, latest[mod.Path])
 		lines, err := repo.Subjects(ctx, spec, mod.Dir, 0)
 		if err != nil {
-			return nil, nil, nil, nil, nil, stop("%s", err.Error())
+			return nil, nil, nil, nil, nil, stop("%w", err)
 		}
 		ids, err := repo.CommitIDs(ctx, spec, mod.Dir, 0)
 		if err != nil {
-			return nil, nil, nil, nil, nil, stop("%s", err.Error())
+			return nil, nil, nil, nil, nil, stop("%w", err)
 		}
 		full, err := repo.Messages(ctx, spec, mod.Dir, 0)
 		if err != nil {
-			return nil, nil, nil, nil, nil, stop("%s", err.Error())
+			return nil, nil, nil, nil, nil, stop("%w", err)
 		}
 		subjects[mod.Path] = lines
 		shas[mod.Path] = ids
@@ -476,11 +494,11 @@ func inventory(mods []Module, selected, latest map[string]string) []releasenotes
 func readCategories(root string) ([]releasenotes.Category, []string, error) {
 	data, err := os.ReadFile(filepath.Join(root, ".github", "release.yml")) //nolint:gosec // G304: repository release config
 	if err != nil {
-		return nil, nil, stop("%s", err.Error())
+		return nil, nil, stop("%w", err)
 	}
 	cats, ignore, err := releasenotes.Categories(data)
 	if err != nil {
-		return nil, nil, stop("%s", err.Error())
+		return nil, nil, stop("%w", err)
 	}
 
 	return cats, ignore, nil

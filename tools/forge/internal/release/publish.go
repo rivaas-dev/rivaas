@@ -116,13 +116,13 @@ func uncertainCommit(dir string, cause error) error {
 func CreateTag(ctx context.Context, repo publisher, name, sha, message string) error {
 	exists, err := repo.TagExists(ctx, name)
 	if err != nil {
-		return stop("%s", err.Error())
+		return stop("%w", err)
 	}
 	if exists {
 		return stop("tag %s already exists. forge will not move it.", name)
 	}
 	if err = repo.AnnotatedTag(ctx, name, sha, message); err != nil {
-		return stop("the tag %s may have been created. forge will not create another.", name)
+		return stop("the tag %s may have been created. forge will not create another: %w", name, err)
 	}
 
 	return nil
@@ -137,7 +137,7 @@ func TagAndPublish(ctx context.Context, repo publisher, path string, cp *Checkpo
 		}
 		peeled, err := repo.Peel(ctx, mod.Tag)
 		if err != nil {
-			return stop("%s", err.Error())
+			return stop("%w", err)
 		}
 		if peeled != sha {
 			return stop("%s points at %s. forge will not move it.", mod.Tag, peeled)
@@ -291,7 +291,7 @@ func publishModules(c *nabat.Context, repo *git.Repository, state string, cp *Ch
 			if err != nil {
 				return err
 			}
-			if err = verifyCommittedModule(ctx, repo, m, sha); err != nil {
+			if err = ctx.Err(); err != nil {
 				return err
 			}
 			target = sha
@@ -373,6 +373,10 @@ func commitModule(c *nabat.Context, repo *git.Repository, state string, cp *Chec
 	if !ok {
 		return "", DeclinedCommit()
 	}
+	parent, err := repo.Head(ctx)
+	if err != nil {
+		return "", stop("%w", err)
+	}
 	mod.CommitMessage, mod.CommitPaths = message, result.Paths
 	attempted, err = CommitRecorded(ctx, repo, state, cp, mod)
 	if err != nil {
@@ -380,6 +384,9 @@ func commitModule(c *nabat.Context, repo *git.Repository, state string, cp *Chec
 	}
 	if mod.Step != StepCommitted || mod.CommitSHA == "" {
 		return "", stop("missing dependency commit for %s", mod.Dir)
+	}
+	if err = verifyCommittedModule(ctx, repo, mod, mod.CommitSHA, parent); err != nil {
+		return "", err
 	}
 	return mod.CommitSHA, nil
 }
@@ -417,7 +424,7 @@ func dependencyDiff(ctx context.Context, repo *git.Repository, paths []string, c
 	return full, commit.BoundDiff(full), nil
 }
 
-func verifyCommittedModule(ctx context.Context, repo *git.Repository, mod *PlanModule, sha string) error {
+func verifyCommittedModule(ctx context.Context, repo *git.Repository, mod *PlanModule, sha, parent string) error {
 	head, err := repo.Head(ctx)
 	if err != nil {
 		return stop("%w", err)
@@ -425,12 +432,26 @@ func verifyCommittedModule(ctx context.Context, repo *git.Repository, mod *PlanM
 	if head != sha {
 		return stop("HEAD is %s, want dependency commit %s", head, sha)
 	}
+	parents, err := repo.CommitParents(ctx, sha)
+	if err != nil {
+		return stop("%w", err)
+	}
+	if len(parents) != 1 || parents[0] != parent {
+		return stop("dependency commit %s for %s has parents %s, want %s", sha, mod.Dir, strings.Join(parents, ", "), parent)
+	}
+	changed, err := repo.DiffTreePaths(ctx, parent, sha)
+	if err != nil {
+		return stop("%w", err)
+	}
+	if !samePaths(changed, mod.CommitPaths) {
+		return stop("dependency commit %s for %s changed %s, want %s", sha, mod.Dir, strings.Join(changed, ", "), strings.Join(mod.CommitPaths, ", "))
+	}
 	path := filepath.Join(mod.Dir, "go.mod")
 	updated, err := repo.Blob(ctx, sha, path)
 	if err != nil {
 		return stop("%w", err)
 	}
-	original, err := repo.Blob(ctx, sha+"^", path)
+	original, err := repo.Blob(ctx, parent, path)
 	if err != nil {
 		return stop("%w", err)
 	}
@@ -438,6 +459,29 @@ func verifyCommittedModule(ctx context.Context, repo *git.Repository, mod *PlanM
 		return stop("%w", err)
 	}
 	return nil
+}
+
+func samePaths(got, want []string) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	seen := map[string]int{}
+	for _, path := range got {
+		seen[filepath.ToSlash(path)]++
+	}
+	for _, path := range want {
+		key := filepath.ToSlash(path)
+		seen[key]--
+		if seen[key] < 0 {
+			return false
+		}
+	}
+	for _, n := range seen {
+		if n != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func committedTagMessage(ctx context.Context, repo *git.Repository, mod *PlanModule, previous, sha string) (string, error) {

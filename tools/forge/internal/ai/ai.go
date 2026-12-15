@@ -44,7 +44,7 @@ type Config struct {
 	HTTP          *http.Client
 	BaseURL       string
 	// Effort selects reasoning depth for this call. Empty keeps the model default.
-	// It is not a flag. Commit generation sets EffortLow.
+	// It is not a flag. Commit generation and release notes set EffortLow.
 	Effort string
 }
 
@@ -186,6 +186,9 @@ func newProvider(cfg Config, key string) (fantasy.Provider, error) {
 		opts := []openai.Option{
 			openai.WithAPIKey(key),
 			openai.WithUseResponsesAPI(),
+		}
+		if cfg.BaseURL != "" {
+			opts = append(opts, openai.WithBaseURL(cfg.BaseURL))
 		}
 		if cfg.HTTP != nil {
 			opts = append(opts, openai.WithHTTPClient(cfg.HTTP))
