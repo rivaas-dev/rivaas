@@ -104,6 +104,84 @@ func TestShowConfirmationWriteError(t *testing.T) {
 	assert.NotContains(t, err.Error(), `Type "release" to confirm`)
 }
 
+func TestGoSummary(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		facts []goFact
+		want  []string
+	}{
+		{
+			name: "versions align and a directory is grouped",
+			facts: []goFact{
+				{Dir: "config", Kind: "go", Next: "1.26.10"},
+				{Dir: "logging", Kind: "go", Next: "1.26.0"},
+				{Dir: "metrics", Kind: "go", Next: "1.26.0"},
+				{Dir: "middleware/accesslog", Kind: "go", Next: "1.26.0"},
+				{Dir: "middleware/basicauth", Kind: "go", Next: "1.26.0"},
+				{Dir: "app", Kind: "go", Next: "1.27.0"},
+			},
+			want: []string{
+				"1.26.10  config",
+				"1.26.0   logging, metrics",
+				"         middleware: accesslog, basicauth",
+				"1.27.0   app",
+			},
+		},
+		{
+			name:  "one nested module stays inline",
+			facts: []goFact{{Dir: "middleware/accesslog", Kind: "go", Next: "1.26.0"}},
+			want:  []string{"1.26.0  middleware/accesslog"},
+		},
+		{
+			name: "toolchain and a first release",
+			facts: []goFact{
+				{Dir: "binding", Kind: "toolchain", Next: "go1.27.0"},
+				{Dir: "app", Kind: "initial", Next: "1.27.0"},
+			},
+			want: []string{
+				"toolchain go1.27.0  binding",
+				"requires 1.27.0  app",
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tc.want, goSummary(tc.facts))
+		})
+	}
+}
+
+func TestSummaryGoAndBreaking(t *testing.T) {
+	t.Parallel()
+	streams, _, out, errOut := nabattest.NewIO()
+	app := nabat.MustNew("forge", nabat.WithIO(streams))
+	c := nabattest.Context(t, app)
+	view := exampleReview()
+	view.Go = []string{
+		"1.26.10  config",
+		"1.26.0   logging",
+		"         middleware: accesslog, basicauth",
+	}
+	view.Warnings = []string{
+		"binding",
+		"  `WithEvents` was removed.",
+		"",
+		"app",
+		"  `Hooks` was removed.",
+	}
+	showSummary(c, view)
+	text := out.String()
+	assert.Contains(t, text, "1.26.10  config")
+	assert.Contains(t, text, "middleware: accesslog, basicauth")
+	assert.NotContains(t, text, "Planned Go requirement")
+	assert.Contains(t, text, "`WithEvents` was removed.")
+	assert.Contains(t, text, "`Hooks` was removed.")
+	assert.Contains(t, errOut.String(), "binding")
+	assert.Contains(t, errOut.String(), "app")
+	assert.NotContains(t, text+"\n"+errOut.String(), "Breaking change")
+}
+
 func TestSummaryTableAndNarrowFields(t *testing.T) {
 	t.Parallel()
 	streams, _, out, _ := nabattest.NewIO()
@@ -154,7 +232,7 @@ func TestGoDirectiveWarnings(t *testing.T) {
 	require.NoError(t, err)
 	modules := []PlanModule{{Path: "rivaas.dev/binding", Dir: "binding"}}
 	files := map[string]ModuleFile{"rivaas.dev/binding": {Path: "rivaas.dev/binding", Dir: "binding", Go: "1.27.0"}}
-	info, warnings, err := goLines(context.Background(), repo, modules, files, map[string]string{"rivaas.dev/binding": "v0.9.0"})
+	info, warnings, _, err := goLines(context.Background(), repo, modules, files, map[string]string{"rivaas.dev/binding": "v0.9.0"})
 	require.NoError(t, err)
 	assert.Empty(t, info)
 	assert.Equal(t, []string{"Planned Go requirement: 1.27.0 or later (binding)."}, warnings)
@@ -164,15 +242,15 @@ func TestGoDirectiveWarnings(t *testing.T) {
 	gitAdd(t, root, "add", ".")
 	gitAdd(t, root, "commit", "-m", "go")
 	gitAdd(t, root, "tag", "-f", "binding/v0.9.0")
-	_, warnings, err = goLines(context.Background(), repo, modules, files, map[string]string{"rivaas.dev/binding": "v0.9.0"})
+	_, warnings, _, err = goLines(context.Background(), repo, modules, files, map[string]string{"rivaas.dev/binding": "v0.9.0"})
 	require.NoError(t, err)
 	assert.Empty(t, warnings)
 
-	_, warnings, err = goLines(context.Background(), repo, modules, files, map[string]string{"rivaas.dev/binding": "v9.9.9"})
+	_, warnings, _, err = goLines(context.Background(), repo, modules, files, map[string]string{"rivaas.dev/binding": "v9.9.9"})
 	require.NoError(t, err)
 	assert.Empty(t, warnings)
 
-	info, warnings, err = goLines(context.Background(), repo, modules, files, nil)
+	info, warnings, _, err = goLines(context.Background(), repo, modules, files, nil)
 	require.NoError(t, err)
 	assert.Empty(t, warnings)
 	assert.Equal(t, []string{"Requires Go 1.27.0 or later: binding."}, info)
@@ -199,7 +277,7 @@ func TestGoToolchainIsSeparateFromTheDirective(t *testing.T) {
 		"rivaas.dev/app":     {Go: "1.27.0"},
 		"rivaas.dev/binding": {Go: "1.26.0"},
 	}
-	info, warnings, err := goLines(context.Background(), repo, modules, files, map[string]string{
+	info, warnings, _, err := goLines(context.Background(), repo, modules, files, map[string]string{
 		"rivaas.dev/app": "v0.12.0", "rivaas.dev/binding": "v0.9.0",
 	})
 	require.NoError(t, err)
@@ -263,7 +341,7 @@ func TestGoLinesCancelDuringLastRead(t *testing.T) {
 		"rivaas.dev/skipped": {Path: "rivaas.dev/skipped", Dir: "skipped"},
 		"rivaas.dev/binding": {Path: "rivaas.dev/binding", Dir: "binding", Go: "1.27.0"},
 	}
-	_, _, err = goLines(ctx, repo, modules, files, map[string]string{"rivaas.dev/binding": "v0.9.0"})
+	_, _, _, err = goLines(ctx, repo, modules, files, map[string]string{"rivaas.dev/binding": "v0.9.0"})
 	require.ErrorIs(t, err, context.Canceled)
 }
 
@@ -285,7 +363,10 @@ func TestFourModuleDraft(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, exampleMarkdown, drafted.Markdown)
 	assert.NotContains(t, drafted.Markdown, "app: update dependencies")
-	assert.Equal(t, []string{"Breaking change  router The legacy `WithTimeout` option has been removed. Use `WithRequestTimeout`."}, drafted.Breaking)
+	assert.Equal(t, []string{
+		"router",
+		"  The legacy `WithTimeout` option has been removed.",
+	}, drafted.Breaking)
 	var titles []string
 	for _, section := range drafted.Sections {
 		titles = append(titles, section.Title)

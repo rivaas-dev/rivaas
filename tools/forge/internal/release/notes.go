@@ -318,7 +318,12 @@ func formatGoFacts(facts []goFact) (info, warnings []string) {
 	return info, warnings
 }
 
-func groupGoFacts(facts []goFact, kind, format string) []string {
+type goGroup struct {
+	next string
+	dirs []string
+}
+
+func groupedFacts(facts []goFact, kind string) []goGroup {
 	var order []string
 	dirs := map[string][]string{}
 	for _, fact := range facts {
@@ -330,9 +335,93 @@ func groupGoFacts(facts []goFact, kind, format string) []string {
 		}
 		dirs[fact.Next] = append(dirs[fact.Next], fact.Dir)
 	}
-	lines := make([]string, 0, len(order))
+	groups := make([]goGroup, 0, len(order))
 	for _, next := range order {
-		lines = append(lines, fmt.Sprintf(format, next, strings.Join(dirs[next], ", ")))
+		groups = append(groups, goGroup{next: next, dirs: dirs[next]})
+	}
+	return groups
+}
+
+func groupGoFacts(facts []goFact, kind, format string) []string {
+	groups := groupedFacts(facts, kind)
+	lines := make([]string, 0, len(groups))
+	for _, group := range groups {
+		lines = append(lines, fmt.Sprintf(format, group.next, strings.Join(group.dirs, ", ")))
+	}
+	return lines
+}
+
+// goSummary is the terminal form of Go and toolchain facts.
+// The model note keeps the full sentences from formatGoFacts.
+func goSummary(facts []goFact) []string {
+	var lines []string
+	lines = append(lines, summaryKind(facts, "go", "")...)
+	lines = append(lines, summaryKind(facts, "toolchain", "toolchain ")...)
+	lines = append(lines, summaryKind(facts, "initial", "requires ")...)
+	return lines
+}
+
+func summaryKind(facts []goFact, kind, prefix string) []string {
+	groups := groupedFacts(facts, kind)
+	width := 0
+	for _, group := range groups {
+		if n := len(prefix + group.next); n > width {
+			width = n
+		}
+	}
+	var lines []string
+	for _, group := range groups {
+		mods := moduleLines(group.dirs)
+		if len(mods) == 0 {
+			continue
+		}
+		lines = append(lines, fmt.Sprintf("%-*s  %s", width, prefix+group.next, mods[0]))
+		pad := strings.Repeat(" ", width)
+		for _, mod := range mods[1:] {
+			lines = append(lines, pad+"  "+mod)
+		}
+	}
+	return lines
+}
+
+// moduleLines lists directories for one version.
+// Two or more modules under one directory share that name, so a long list does not repeat the prefix.
+func moduleLines(dirs []string) []string {
+	const groupAt = 2
+	counts := map[string]int{}
+	for _, dir := range dirs {
+		parent, _, ok := strings.Cut(dir, "/")
+		if !ok {
+			continue
+		}
+		counts[parent]++
+	}
+	grouped := map[string]bool{}
+	for parent, n := range counts {
+		if n >= groupAt {
+			grouped[parent] = true
+		}
+	}
+	var flat []string
+	children := map[string][]string{}
+	var groupOrder []string
+	for _, dir := range dirs {
+		parent, child, ok := strings.Cut(dir, "/")
+		if ok && grouped[parent] {
+			if _, seen := children[parent]; !seen {
+				groupOrder = append(groupOrder, parent)
+			}
+			children[parent] = append(children[parent], child)
+			continue
+		}
+		flat = append(flat, dir)
+	}
+	var lines []string
+	if len(flat) > 0 {
+		lines = append(lines, strings.Join(flat, ", "))
+	}
+	for _, parent := range groupOrder {
+		lines = append(lines, parent+": "+strings.Join(children[parent], ", "))
 	}
 	return lines
 }

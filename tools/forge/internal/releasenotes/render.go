@@ -348,9 +348,37 @@ func Draft(doc Document) (DraftResult, error) {
 func breakingLines(doc Document) []string {
 	var lines []string
 	for _, mod := range doc.Modules {
+		if len(mod.Changes.Breaking) == 0 {
+			continue
+		}
+		if len(lines) > 0 {
+			lines = append(lines, "")
+		}
+		lines = append(lines, mod.Dir)
 		for _, item := range mod.Changes.Breaking {
-			lines = append(lines, "Breaking change  "+mod.Dir+" "+item.Body)
+			lines = append(lines, "  "+firstSentence(item.Body))
 		}
 	}
 	return lines
+}
+
+// firstSentence is the summary form of a breaking item.
+// The rest of the body stays in the release notes.
+func firstSentence(body string) string {
+	runes := []rune(body)
+	tick := false
+	for i, r := range runes {
+		if r == '`' {
+			tick = !tick
+			continue
+		}
+		if tick || r != '.' {
+			continue
+		}
+		if i+1 < len(runes) && runes[i+1] >= '0' && runes[i+1] <= '9' {
+			continue
+		}
+		return string(runes[:i+1])
+	}
+	return strings.TrimSpace(body)
 }

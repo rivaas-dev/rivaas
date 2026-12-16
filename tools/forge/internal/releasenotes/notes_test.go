@@ -40,6 +40,7 @@ func TestModulePromptIsOneModule(t *testing.T) {
 	assert.Contains(t, text, "[diff truncated]")
 	assert.NotContains(t, text, strings.Repeat("x", diffLimit+1))
 	assert.Contains(t, text, "one module")
+	assert.Contains(t, text, "Only a breaking item is an object.")
 }
 
 func TestHighlightsPromptUsesModuleNotes(t *testing.T) {
@@ -186,6 +187,7 @@ func TestParseModuleRejectsExtraFields(t *testing.T) {
 	}{
 		{"flat breaking", "openapi", `{"name":"openapi","breaking":["Operation was renamed."]}`},
 		{"string breaking", "openapi", `{"name":"openapi","changes":{"breaking":["Operation was renamed."],"features":[],"enhancements":[],"fixed":[],"documentation":[],"dependencies":[]}}`},
+		{"object dependency", "openapi", `{"name":"openapi","changes":{"breaking":[],"features":[],"enhancements":[],"fixed":[],"documentation":[],"dependencies":[{"body":"Require errors v0.8.0."}]}}`},
 		{"migration", "openapi", `{"name":"openapi",` + body + `,"migration":["Do this."]}`},
 		{"version", "openapi", `{"name":"openapi","version":"v0.22.0",` + body + `}`},
 		{"previous", "openapi", `{"name":"openapi","previous":"v0.21.0",` + body + `}`},

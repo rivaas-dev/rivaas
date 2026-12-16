@@ -232,7 +232,7 @@ func planRelease(c *nabat.Context, cfg ai.Config, repo *git.Repository, remote, 
 		return reviewData{}, err
 	}
 	rows := inventory(mods, selected, latest)
-	info, goWarns, goErr := goLines(ctx, repo, modules, byPath, latest)
+	info, goWarns, summary, goErr := goLines(ctx, repo, modules, byPath, latest)
 	if goErr != nil {
 		return reviewData{}, goErr
 	}
@@ -290,7 +290,7 @@ func planRelease(c *nabat.Context, cfg ai.Config, repo *git.Repository, remote, 
 		Sections:       drafted.Sections,
 		Warnings:       warnings,
 		Info:           info,
-		Go:             append(append([]string{}, goWarns...), info...),
+		Go:             summary,
 		Inventory:      rows,
 	}, nil
 }
@@ -319,11 +319,11 @@ func releaseNotes(c *nabat.Context, cfg ai.Config, repo *git.Repository, modules
 	return draftRelease(c, cfg, repo, modules, subjects, shas, latest, byPath, ignore, goNote, doc, client, ai.Generate)
 }
 
-func goLines(ctx context.Context, repo *git.Repository, modules []PlanModule, byPath map[string]ModuleFile, latest map[string]string) ([]string, []string, error) {
+func goLines(ctx context.Context, repo *git.Repository, modules []PlanModule, byPath map[string]ModuleFile, latest map[string]string) (info, warnings, summary []string, err error) {
 	var facts []goFact
 	for _, mod := range modules {
-		if err := ctx.Err(); err != nil {
-			return nil, nil, err
+		if err = ctx.Err(); err != nil {
+			return nil, nil, nil, err
 		}
 		file := byPath[mod.Path]
 		currentTool := toolchainOf(filepath.Join(repo.Root(), mod.Dir, "go.mod"))
@@ -335,8 +335,8 @@ func goLines(ctx context.Context, repo *git.Repository, modules []PlanModule, by
 			continue
 		}
 		blob, blobErr := repo.Blob(ctx, mod.Dir+"/"+prev, filepath.Join(mod.Dir, "go.mod"))
-		if err := ctx.Err(); err != nil {
-			return nil, nil, err
+		if err = ctx.Err(); err != nil {
+			return nil, nil, nil, err
 		}
 		if blobErr != nil {
 			continue
@@ -355,11 +355,11 @@ func goLines(ctx context.Context, repo *git.Repository, modules []PlanModule, by
 			}
 		}
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, nil, err
+	if err = ctx.Err(); err != nil {
+		return nil, nil, nil, err
 	}
-	info, warnings := formatGoFacts(facts)
-	return info, warnings, nil
+	info, warnings = formatGoFacts(facts)
+	return info, warnings, goSummary(facts), nil
 }
 
 func toolchainOf(path string) string {

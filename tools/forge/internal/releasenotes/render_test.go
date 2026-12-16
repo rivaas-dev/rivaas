@@ -48,6 +48,23 @@ func TestRenderExample(t *testing.T) {
 	assert.Equal(t, exampleMarkdown(repo), drafted.Markdown)
 }
 
+func TestFirstSentence(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		body, want string
+	}{
+		{"`WithEvents` was removed. Callers must pass `WithResult`.", "`WithEvents` was removed."},
+		{"Require Go 1.26.0 or later. Callers must update.", "Require Go 1.26.0 or later."},
+		{"`a.b` is removed. Callers must stop.", "`a.b` is removed."},
+		{"`Hooks` was removed", "`Hooks` was removed"},
+	} {
+		t.Run(tc.want, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tc.want, firstSentence(tc.body))
+		})
+	}
+}
+
 func TestPullTitle(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {

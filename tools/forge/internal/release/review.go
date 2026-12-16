@@ -105,14 +105,26 @@ func showSummary(c *nabat.Context, v reviewData) {
 		{Key: "Dependency updates", Value: countNoun(dependencyModules(v), "module", "modules")},
 		{Key: "Dependency commits", Value: countNoun(dependencyCommits(v), "planned", "planned")},
 	}
-	if len(v.Go) > 0 {
-		fields = append(fields, nabat.Field{Key: "Go", Value: strings.Join(v.Go, " ")})
+	for i, line := range v.Go {
+		key := ""
+		if i == 0 {
+			key = "Go"
+		}
+		fields = append(fields, nabat.Field{Key: key, Value: line})
 	}
 	c.Fields(fields).Print()
-	for _, line := range v.Warnings {
+	showWarnings(c, v.Warnings)
+	releaseTable(c, []string{"Module", "Current", "Next", "Bump", "Action"}, moduleRows(v))
+}
+
+func showWarnings(c *nabat.Context, lines []string) {
+	for _, line := range lines {
+		if line == "" || strings.HasPrefix(line, "  ") {
+			c.Println(line)
+			continue
+		}
 		c.Warn(line)
 	}
-	releaseTable(c, []string{"Module", "Current", "Next", "Bump", "Action"}, moduleRows(v))
 }
 
 func bumpPhrase(bump map[string]string) string {
