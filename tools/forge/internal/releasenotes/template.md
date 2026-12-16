@@ -10,14 +10,6 @@
 
 {{module_changes}}
 
-## Migration Guide
-
-{{migration}}
-
-## What's Changed
-
-{{whats_changed}}
-
 {{#new_contributors}}
 ## New Contributors
 

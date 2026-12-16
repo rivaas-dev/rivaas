@@ -39,15 +39,6 @@ var modulePromptText string
 //go:embed highlights_prompt.txt
 var highlightsPromptText string
 
-var noteCategories = []string{
-	"breaking",
-	"features",
-	"enhancements",
-	"fixed",
-	"documentation",
-	"dependencies",
-}
-
 //go:embed template.md
 var templateText string
 
@@ -72,11 +63,27 @@ type ModelNotes struct {
 	Modules    []ModelModule `json:"modules"`
 }
 
+// Breaking is one breaking change. Code is the call a caller writes now, without a fence.
+type Breaking struct {
+	Body string `json:"body"`
+	Code string `json:"code,omitempty"`
+}
+
+// ModelChanges is the category text for one module.
+// A breaking item carries the caller edit. The other categories are sentences.
+type ModelChanges struct {
+	Breaking      []Breaking `json:"breaking"`
+	Features      []string   `json:"features"`
+	Enhancements  []string   `json:"enhancements"`
+	Fixed         []string   `json:"fixed"`
+	Documentation []string   `json:"documentation"`
+	Dependencies  []string   `json:"dependencies"`
+}
+
 // ModelModule is one module in the model JSON.
 type ModelModule struct {
-	Name      string              `json:"name"`
-	Changes   map[string][]string `json:"changes"`
-	Migration []string            `json:"migration"`
+	Name    string       `json:"name"`
+	Changes ModelChanges `json:"changes"`
 }
 
 // PromptModule is one released module's input.
@@ -124,13 +131,26 @@ func HighlightsPrompt(marker string, modules []ModelModule) string {
 func moduleBrief(mod ModelModule) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "module %s\n", mod.Name)
-	for _, key := range noteCategories {
-		for _, line := range mod.Changes[key] {
-			fmt.Fprintf(&b, "%s: %s\n", key, line)
+	for _, item := range mod.Changes.Breaking {
+		fmt.Fprintf(&b, "breaking: %s\n", item.Body)
+		if strings.TrimSpace(item.Code) != "" {
+			fmt.Fprintf(&b, "breaking code:\n%s\n", item.Code)
 		}
 	}
-	for _, line := range mod.Migration {
-		fmt.Fprintf(&b, "migration: %s\n", line)
+	for _, line := range mod.Changes.Features {
+		fmt.Fprintf(&b, "features: %s\n", line)
+	}
+	for _, line := range mod.Changes.Enhancements {
+		fmt.Fprintf(&b, "enhancements: %s\n", line)
+	}
+	for _, line := range mod.Changes.Fixed {
+		fmt.Fprintf(&b, "fixed: %s\n", line)
+	}
+	for _, line := range mod.Changes.Documentation {
+		fmt.Fprintf(&b, "documentation: %s\n", line)
+	}
+	for _, line := range mod.Changes.Dependencies {
+		fmt.Fprintf(&b, "dependencies: %s\n", line)
 	}
 
 	return b.String()
@@ -161,12 +181,6 @@ func ParseModule(raw, name string, pullNumbers map[int]bool) (ModelModule, error
 		return ModelModule{}, err
 	}
 	mod.Changes = changes
-	if mod.Migration == nil {
-		mod.Migration = []string{}
-	}
-	if err = checkSentences(mod.Migration); err != nil {
-		return ModelModule{}, err
-	}
 	if err = checkPullNumbers(mod, pullNumbers); err != nil {
 		return ModelModule{}, err
 	}
@@ -257,48 +271,93 @@ func rejectProse(raw string) error {
 
 // fillChanges supplies an empty list for a category the model left out.
 // An omitted category means that category does not apply.
-func fillChanges(changes map[string][]string) (map[string][]string, error) {
-	if changes == nil {
-		changes = map[string][]string{}
+func fillChanges(changes ModelChanges) (ModelChanges, error) {
+	var err error
+	if changes.Breaking, err = fillBreaking(changes.Breaking); err != nil {
+		return ModelChanges{}, err
 	}
-	for _, key := range noteCategories {
-		items, ok := changes[key]
-		if !ok || items == nil {
-			changes[key] = []string{}
-			continue
-		}
-		if err := checkSentences(items); err != nil {
-			return nil, err
-		}
+	if changes.Features, err = fillSentences(changes.Features); err != nil {
+		return ModelChanges{}, err
 	}
-	if len(changes) != len(noteCategories) {
-		return nil, fmt.Errorf("the release notes include an unknown category")
+	if changes.Enhancements, err = fillSentences(changes.Enhancements); err != nil {
+		return ModelChanges{}, err
 	}
-	collapseChanges(changes)
+	if changes.Fixed, err = fillSentences(changes.Fixed); err != nil {
+		return ModelChanges{}, err
+	}
+	if changes.Documentation, err = fillSentences(changes.Documentation); err != nil {
+		return ModelChanges{}, err
+	}
+	if changes.Dependencies, err = fillSentences(changes.Dependencies); err != nil {
+		return ModelChanges{}, err
+	}
 
-	return changes, nil
+	return collapseChanges(changes), nil
+}
+
+func fillBreaking(items []Breaking) ([]Breaking, error) {
+	if items == nil {
+		return []Breaking{}, nil
+	}
+	for _, item := range items {
+		if strings.TrimSpace(item.Body) == "" || strings.Contains(item.Body, "\n") {
+			return nil, fmt.Errorf("the release notes contain an empty sentence")
+		}
+	}
+
+	return items, nil
+}
+
+func fillSentences(items []string) ([]string, error) {
+	if items == nil {
+		return []string{}, nil
+	}
+	if err := checkSentences(items); err != nil {
+		return nil, err
+	}
+
+	return items, nil
 }
 
 // collapseChanges keeps the first category for a repeated sentence.
 // Breaking comes first, so it wins over a feature, enhancement, or fix.
 // A go or toolchain directive note is not a dependency update.
-func collapseChanges(changes map[string][]string) {
+func collapseChanges(changes ModelChanges) ModelChanges {
 	seen := map[string]bool{}
-	for _, key := range noteCategories {
-		kept := make([]string, 0, len(changes[key]))
-		for _, item := range changes[key] {
-			if key == "dependencies" && directiveNote(item) {
-				continue
-			}
-			norm := sentenceKey(item)
-			if seen[norm] {
-				continue
-			}
-			seen[norm] = true
-			kept = append(kept, item)
+	kept := make([]Breaking, 0, len(changes.Breaking))
+	for _, item := range changes.Breaking {
+		norm := sentenceKey(item.Body)
+		if seen[norm] {
+			continue
 		}
-		changes[key] = kept
+		seen[norm] = true
+		kept = append(kept, item)
 	}
+	changes.Breaking = kept
+	changes.Features = collapseSentences("features", changes.Features, seen)
+	changes.Enhancements = collapseSentences("enhancements", changes.Enhancements, seen)
+	changes.Fixed = collapseSentences("fixed", changes.Fixed, seen)
+	changes.Documentation = collapseSentences("documentation", changes.Documentation, seen)
+	changes.Dependencies = collapseSentences("dependencies", changes.Dependencies, seen)
+
+	return changes
+}
+
+func collapseSentences(key string, items []string, seen map[string]bool) []string {
+	kept := make([]string, 0, len(items))
+	for _, item := range items {
+		if key == "dependencies" && directiveNote(item) {
+			continue
+		}
+		norm := sentenceKey(item)
+		if seen[norm] {
+			continue
+		}
+		seen[norm] = true
+		kept = append(kept, item)
+	}
+
+	return kept
 }
 
 func directiveNote(line string) bool {
@@ -321,10 +380,23 @@ func directiveNote(line string) bool {
 func DropCopiedHighlights(highlights []Highlight, modules []ModelModule) []Highlight {
 	seen := map[string]bool{}
 	for _, mod := range modules {
-		for _, items := range mod.Changes {
-			for _, item := range items {
-				seen[sentenceKey(item)] = true
-			}
+		for _, item := range mod.Changes.Breaking {
+			seen[sentenceKey(item.Body)] = true
+		}
+		for _, item := range mod.Changes.Features {
+			seen[sentenceKey(item)] = true
+		}
+		for _, item := range mod.Changes.Enhancements {
+			seen[sentenceKey(item)] = true
+		}
+		for _, item := range mod.Changes.Fixed {
+			seen[sentenceKey(item)] = true
+		}
+		for _, item := range mod.Changes.Documentation {
+			seen[sentenceKey(item)] = true
+		}
+		for _, item := range mod.Changes.Dependencies {
+			seen[sentenceKey(item)] = true
 		}
 	}
 	kept := make([]Highlight, 0, len(highlights))
@@ -689,38 +761,18 @@ func Validate(raw string, allowed []string, pullNumbers map[string]map[int]bool)
 	return notes, nil
 }
 
-// AssignCategory returns the first matching category title.
-// ignore lists labels that drop the pull request.
-func AssignCategory(labels []string, categories []Category, ignore []string) (string, bool) {
-	for _, label := range labels {
-		if slices.Contains(ignore, label) {
-			return "", false
-		}
-	}
-	for _, cat := range categories {
-		for _, want := range cat.Labels {
-			if want == "*" || slices.Contains(labels, want) {
-				return cat.Title, true
-			}
-		}
-	}
-
-	return "", false
-}
-
 // ApplyDraft fills doc from the accepted notes and returns the draft.
 // versions maps a directory name to the selected version, including the leading v.
 func ApplyDraft(notes ModelNotes, versions map[string]string, doc Document) (DraftResult, error) {
 	doc.Highlights = notes.Highlights
-	doc.Migrations = map[string][]string{}
 	doc.Modules = nil
 	for _, mod := range notes.Modules {
 		doc.Modules = append(doc.Modules, ModuleChange{
 			Dir:     mod.Name,
 			Version: versions[mod.Name],
 			Changes: mod.Changes,
+			Pulls:   doc.ModulePulls[mod.Name],
 		})
-		doc.Migrations[mod.Name] = mod.Migration
 	}
 	return Draft(doc)
 }

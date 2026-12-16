@@ -35,7 +35,8 @@ type InventoryRow struct {
 type ModuleChange struct {
 	Dir     string
 	Version string
-	Changes map[string][]string
+	Changes ModelChanges
+	Pulls   []Pull
 }
 
 // Pull is one pull request kept for the notes.
@@ -45,8 +46,6 @@ type Pull struct {
 	Author      string
 	URL         string
 	Association string
-	Labels      []string
-	Category    string
 }
 
 // Category is one heading from .github/release.yml.
@@ -57,11 +56,11 @@ type Category struct {
 
 // Document is the rendered release body.
 type Document struct {
-	Highlights      []Highlight
-	Inventory       []InventoryRow
-	Modules         []ModuleChange
-	Migrations      map[string][]string
-	Pulls           []Pull
+	Highlights []Highlight
+	Inventory  []InventoryRow
+	Modules    []ModuleChange
+	// ModulePulls maps a module directory to the pull requests whose commits touched it.
+	ModulePulls     map[string][]Pull
 	Categories      []Category
 	NewContributors []string
 	RepoURL         string
@@ -75,9 +74,7 @@ func Render(doc Document) (string, error) {
 	values := map[string]string{
 		"highlights":       renderHighlights(doc),
 		"module_versions":  renderInventory(doc),
-		"module_changes":   renderModules(doc, false),
-		"migration":        renderMigration(doc),
-		"whats_changed":    renderWhatsChanged(doc),
+		"module_changes":   renderModules(doc),
 		"new_contributors": strings.Join(doc.NewContributors, "\n"),
 		"full_changelog":   renderChangelog(doc),
 	}
@@ -128,7 +125,7 @@ func renderHighlights(doc Document) string {
 			b.WriteByte('\n')
 		}
 		fmt.Fprintf(&b, "### %s\n\n%s\n", item.Title, item.Body)
-		if code := highlightCode(item.Code); code != "" {
+		if code := strings.TrimSpace(item.Code); code != "" {
 			b.WriteString("\n```go\n")
 			b.WriteString(code)
 			b.WriteString("\n```\n")
@@ -136,20 +133,6 @@ func renderHighlights(doc Document) string {
 	}
 
 	return b.String()
-}
-
-func highlightCode(code string) string {
-	code = strings.TrimSpace(code)
-	if !strings.HasPrefix(code, "```") {
-		return code
-	}
-	_, rest, ok := strings.Cut(code, "\n")
-	if !ok {
-		return ""
-	}
-	rest = strings.TrimSpace(rest)
-	rest = strings.TrimSuffix(rest, "```")
-	return strings.TrimSpace(rest)
 }
 
 // SortedInventory returns the inventory in the order used by the GitHub table.
@@ -201,7 +184,7 @@ func changesCell(repo string, row InventoryRow) string {
 	}
 }
 
-func renderModules(doc Document, preview bool) string {
+func renderModules(doc Document) string {
 	if doc.EmptyRelease {
 		return "No modules were released.\n"
 	}
@@ -216,31 +199,95 @@ func renderModules(doc Document, preview bool) string {
 			if len(cat.Labels) == 1 && cat.Labels[0] == "*" {
 				continue
 			}
-			items := mod.Changes[categoryKey(cat.Title)]
-			if len(items) == 0 {
-				continue
-			}
-			wrote = true
-			fmt.Fprintf(&b, "\n#### %s\n\n", cat.Title)
-			for _, item := range items {
-				fmt.Fprintf(&b, "- %s\n", item)
+			if renderCategory(&b, cat.Title, mod.Changes) {
+				wrote = true
 			}
 		}
 		if !wrote {
 			b.WriteString("\nNo notable changes.\n")
 		}
-		if preview {
-			steps := doc.Migrations[mod.Dir]
-			if len(steps) > 0 {
-				b.WriteString("\nMigration\n")
-				for _, step := range steps {
-					fmt.Fprintf(&b, "%s\n", step)
-				}
-			}
-		}
+		writeModulePulls(&b, mod.Dir, mod.Pulls)
 	}
 
 	return b.String()
+}
+
+func writeModulePulls(b *strings.Builder, dir string, pulls []Pull) {
+	if len(pulls) == 0 {
+		return
+	}
+	sorted := append([]Pull(nil), pulls...)
+	sort.Slice(sorted, func(i, j int) bool {
+		return sorted[i].Number < sorted[j].Number
+	})
+	b.WriteByte('\n')
+	for _, pull := range sorted {
+		title := pullTitle(dir, pull.Title)
+		if title == "" {
+			fmt.Fprintf(b, "[#%d](%s) by @%s\n", pull.Number, pull.URL, pull.Author)
+			continue
+		}
+		fmt.Fprintf(b, "[#%d %s](%s) by @%s\n", pull.Number, title, pull.URL, pull.Author)
+	}
+}
+
+// pullTitle is the pull request title shown under a module.
+// A leading directory prefix and a trailing period repeat the heading or look like a second note.
+func pullTitle(dir, title string) string {
+	title = strings.Join(strings.Fields(title), " ")
+	if rest, ok := strings.CutPrefix(title, dir+":"); ok {
+		title = strings.TrimSpace(rest)
+	}
+	title = strings.TrimRight(title, ".")
+	return strings.NewReplacer("[", "(", "]", ")").Replace(title)
+}
+
+func renderCategory(b *strings.Builder, title string, changes ModelChanges) bool {
+	if categoryKey(title) == "breaking" {
+		if len(changes.Breaking) == 0 {
+			return false
+		}
+		fmt.Fprintf(b, "\n#### %s\n\n", title)
+		for i, item := range changes.Breaking {
+			if i > 0 {
+				b.WriteByte('\n')
+			}
+			b.WriteString(item.Body)
+			b.WriteByte('\n')
+			if code := strings.TrimSpace(item.Code); code != "" {
+				b.WriteString("\n```go\n")
+				b.WriteString(code)
+				b.WriteString("\n```\n")
+			}
+		}
+		return true
+	}
+	items := textItems(changes, categoryKey(title))
+	if len(items) == 0 {
+		return false
+	}
+	fmt.Fprintf(b, "\n#### %s\n\n", title)
+	for _, item := range items {
+		fmt.Fprintf(b, "- %s\n", item)
+	}
+	return true
+}
+
+func textItems(changes ModelChanges, key string) []string {
+	switch key {
+	case "features":
+		return changes.Features
+	case "enhancements":
+		return changes.Enhancements
+	case "fixed":
+		return changes.Fixed
+	case "documentation":
+		return changes.Documentation
+	case "dependencies":
+		return changes.Dependencies
+	default:
+		return nil
+	}
 }
 
 func categoryKey(title string) string {
@@ -260,71 +307,6 @@ func categoryKey(title string) string {
 	default:
 		return ""
 	}
-}
-
-func renderMigration(doc Document) string {
-	if doc.EmptyRelease {
-		return "No migration required.\n"
-	}
-	var b strings.Builder
-	any := false
-	for _, mod := range doc.Modules {
-		steps := doc.Migrations[mod.Dir]
-		if len(steps) == 0 {
-			continue
-		}
-		any = true
-		if b.Len() > 0 {
-			b.WriteByte('\n')
-		}
-		fmt.Fprintf(&b, "### %s\n\n", mod.Dir)
-		b.WriteString("> [!TIP]\n> **Migration**\n>\n")
-		if len(steps) == 1 {
-			fmt.Fprintf(&b, "> %s\n", steps[0])
-		} else {
-			for _, step := range steps {
-				fmt.Fprintf(&b, "> - %s\n", step)
-			}
-		}
-	}
-	if !any {
-		return "No migration required.\n"
-	}
-
-	return b.String()
-}
-
-func renderWhatsChanged(doc Document) string {
-	if doc.EmptyRelease || len(doc.Pulls) == 0 {
-		return "No pull requests in this release.\n"
-	}
-	var b strings.Builder
-	any := false
-	for _, cat := range doc.Categories {
-		var lines []string
-		for _, pull := range doc.Pulls {
-			if pull.Category == cat.Title {
-				lines = append(lines, fmt.Sprintf("* %s by @%s in %s", pull.Title, pull.Author, pull.URL))
-			}
-		}
-		if len(lines) == 0 {
-			continue
-		}
-		if any {
-			b.WriteByte('\n')
-		}
-		any = true
-		fmt.Fprintf(&b, "### %s\n\n", cat.Title)
-		for _, line := range lines {
-			b.WriteString(line)
-			b.WriteByte('\n')
-		}
-	}
-	if !any {
-		return "No pull requests in this release.\n"
-	}
-
-	return b.String()
 }
 
 func renderChangelog(doc Document) string {
@@ -348,8 +330,7 @@ type DraftResult struct {
 	Breaking []string
 }
 
-// Draft renders doc and the review sections. The published Markdown uses the
-// GitHub migration alert. The Module Changes section adds plain migration lines.
+// Draft renders doc and the review sections.
 func Draft(doc Document) (DraftResult, error) {
 	markdown, err := Render(doc)
 	if err != nil {
@@ -358,9 +339,7 @@ func Draft(doc Document) (DraftResult, error) {
 	sections := []Section{
 		{Title: "Highlights", Markdown: "## Highlights\n\n" + renderHighlights(doc)},
 		{Title: "Module Versions", Markdown: "## Module Versions\n\n" + renderInventory(doc)},
-		{Title: "Module Changes", Markdown: "## Module Changes\n\n" + renderModules(doc, true)},
-		{Title: "Migration Guide", Markdown: "## Migration Guide\n\n" + renderMigration(doc)},
-		{Title: "What's Changed", Markdown: "## What's Changed\n\n" + renderWhatsChanged(doc)},
+		{Title: "Module Changes", Markdown: "## Module Changes\n\n" + renderModules(doc)},
 		{Title: "Full Changelog", Markdown: "## Full Changelog\n\n" + renderChangelog(doc)},
 	}
 	return DraftResult{Markdown: markdown, Sections: sections, Breaking: breakingLines(doc)}, nil
@@ -369,8 +348,8 @@ func Draft(doc Document) (DraftResult, error) {
 func breakingLines(doc Document) []string {
 	var lines []string
 	for _, mod := range doc.Modules {
-		for _, item := range mod.Changes["breaking"] {
-			lines = append(lines, "Breaking change  "+mod.Dir+" "+item)
+		for _, item := range mod.Changes.Breaking {
+			lines = append(lines, "Breaking change  "+mod.Dir+" "+item.Body)
 		}
 	}
 	return lines

@@ -285,14 +285,14 @@ func TestFourModuleDraft(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, exampleMarkdown, drafted.Markdown)
 	assert.NotContains(t, drafted.Markdown, "app: update dependencies")
-	assert.Equal(t, []string{"Breaking change  router The legacy WithTimeout option has been removed."}, drafted.Breaking)
+	assert.Equal(t, []string{"Breaking change  router The legacy `WithTimeout` option has been removed. Use `WithRequestTimeout`."}, drafted.Breaking)
 	var titles []string
 	for _, section := range drafted.Sections {
 		titles = append(titles, section.Title)
 	}
-	assert.Equal(t, []string{"Highlights", "Module Versions", "Module Changes", "Migration Guide", "What's Changed", "Full Changelog"}, titles)
-	assert.Contains(t, drafted.Sections[2].Markdown, "Migration\nReplace WithTimeout(d) with WithRequestTimeout(d).")
-	assert.NotContains(t, drafted.Markdown, "\nMigration\n")
+	assert.Equal(t, []string{"Highlights", "Module Versions", "Module Changes", "Full Changelog"}, titles)
+	assert.Contains(t, drafted.Sections[2].Markdown, "```go\nrouter.WithRequestTimeout(d)\n```")
+	assert.NotContains(t, drafted.Markdown, "## Migration Guide")
 }
 
 func exampleReview() reviewData {
@@ -352,16 +352,18 @@ func exampleDocument() releasenotes.Document {
 		},
 		Modules: []releasenotes.ModuleChange{
 			{Dir: "binding", Version: "v0.9.1", Changes: emptyChanges()},
-			{Dir: "router", Version: "v0.16.0", Changes: map[string][]string{
-				"breaking": {"The legacy WithTimeout option has been removed."},
-				"features": {"Set a timeout for each route with WithRequestTimeout."},
+			{Dir: "router", Version: "v0.16.0", Changes: releasenotes.ModelChanges{
+				Breaking: []releasenotes.Breaking{{
+					Body: "The legacy `WithTimeout` option has been removed. Use `WithRequestTimeout`.",
+					Code: "router.WithRequestTimeout(d)",
+				}},
+				Features: []string{"Set a timeout for each route with WithRequestTimeout."},
 			}},
 			{Dir: "validation", Version: "v0.7.2", Changes: emptyChanges()},
-			{Dir: "app", Version: "v0.13.0", Changes: map[string][]string{
-				"dependencies": {"Update binding to v0.9.1, router to v0.16.0, and validation to v0.7.2."},
+			{Dir: "app", Version: "v0.13.0", Changes: releasenotes.ModelChanges{
+				Dependencies: []string{"Update binding to v0.9.1, router to v0.16.0, and validation to v0.7.2."},
 			}},
 		},
-		Migrations:      map[string][]string{"router": {"Replace WithTimeout(d) with WithRequestTimeout(d)."}},
 		Categories:      releaseCategories(),
 		RepoURL:         repoURL,
 		PreviousProject: "release-2026.12.13",
@@ -369,10 +371,8 @@ func exampleDocument() releasenotes.Document {
 	}
 }
 
-func emptyChanges() map[string][]string {
-	return map[string][]string{
-		"breaking": {}, "features": {}, "enhancements": {}, "fixed": {}, "documentation": {}, "dependencies": {},
-	}
+func emptyChanges() releasenotes.ModelChanges {
+	return releasenotes.ModelChanges{}
 }
 
 func releaseCategories() []releasenotes.Category {
@@ -409,8 +409,7 @@ No notable changes.
 
 #### Breaking Changes
 
-- The legacy WithTimeout option has been removed.
-
+` + "The legacy `WithTimeout` option has been removed. Use `WithRequestTimeout`.\n\n```go\nrouter.WithRequestTimeout(d)\n```\n" + `
 #### New Features
 
 - Set a timeout for each route with WithRequestTimeout.
@@ -424,19 +423,6 @@ No notable changes.
 #### Dependencies
 
 - Update binding to v0.9.1, router to v0.16.0, and validation to v0.7.2.
-
-## Migration Guide
-
-### router
-
-> [!TIP]
-> **Migration**
->
-> Replace WithTimeout(d) with WithRequestTimeout(d).
-
-## What's Changed
-
-No pull requests in this release.
 
 ## Full Changelog
 

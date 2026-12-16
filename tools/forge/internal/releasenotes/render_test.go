@@ -23,7 +23,7 @@ import (
 
 func TestRenderExample(t *testing.T) {
 	t.Parallel()
-	raw := `{"highlights":[{"title":"Missing field","body":"errors adds a sentinel for a missing field.","code":"errors.ErrMissing"},{"title":"Dependency","body":"The application requires errors v0.8.0."}],"modules":[{"name":"errors","changes":{"breaking":[],"features":["Add a sentinel for a missing field."],"enhancements":[],"fixed":[],"documentation":[],"dependencies":[]},"migration":[]},{"name":"app","changes":{"breaking":[],"features":[],"enhancements":["The application prints the validation field path."],"fixed":[],"documentation":[],"dependencies":["Require errors v0.8.0."]},"migration":[]}]}`
+	raw := `{"highlights":[{"title":"Missing field","body":"errors adds a sentinel for a missing field.","code":"errors.ErrMissing"},{"title":"Dependency","body":"The application requires errors v0.8.0."}],"modules":[{"name":"errors","changes":{"breaking":[],"features":["Add a sentinel for a missing field."],"enhancements":[],"fixed":[],"documentation":[],"dependencies":[]}},{"name":"app","changes":{"breaking":[],"features":[],"enhancements":["The application prints the validation field path."],"fixed":[],"documentation":[],"dependencies":["Require errors v0.8.0."]}}]}`
 	notes, err := Validate(raw, []string{"errors", "app"}, map[string]map[int]bool{
 		"errors": {},
 		"app":    {},
@@ -37,10 +37,10 @@ func TestRenderExample(t *testing.T) {
 			{Dir: "router", Previous: "v0.15.1", Current: "v0.15.1", PrevTag: "router/v0.15.1", CurTag: "router/v0.15.1", Status: "Unchanged", Group: 1},
 		},
 		Categories: exampleCategories(),
-		Pulls: []Pull{{
-			Number: 121, Title: "Print the validation field path", Author: "octocat",
-			URL: repo + "/pull/121", Category: "Enhancements",
-		}},
+		ModulePulls: map[string][]Pull{"app": {{
+			Number: 121, Title: "app: Print the validation field path.", Author: "octocat",
+			URL: repo + "/pull/121",
+		}}},
 		RepoURL:    repo,
 		ProjectTag: "release-2026.12.10",
 	})
@@ -48,9 +48,27 @@ func TestRenderExample(t *testing.T) {
 	assert.Equal(t, exampleMarkdown(repo), drafted.Markdown)
 }
 
+func TestPullTitle(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		dir, title, want string
+	}{
+		{"app", "app: add generic bind methods to Context", "add generic bind methods to Context"},
+		{"app", "Sanitize 5xx error details.", "Sanitize 5xx error details"},
+		{"middleware/methodoverride", "middleware/methodoverride: keep the slash", "keep the slash"},
+		{"app", "binding: add a sentinel", "binding: add a sentinel"},
+		{"app", "app: see the [note]", "see the (note)"},
+	} {
+		t.Run(tc.title, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tc.want, pullTitle(tc.dir, tc.title))
+		})
+	}
+}
+
 func TestRejectsLogin(t *testing.T) {
 	t.Parallel()
-	raw := `{"highlights":[{"title":"Thanks","body":"thanks @octocat"}],"modules":[{"name":"errors","changes":{"breaking":[],"features":[],"enhancements":[],"fixed":[],"documentation":[],"dependencies":[]},"migration":[]}]}`
+	raw := `{"highlights":[{"title":"Thanks","body":"thanks @octocat"}],"modules":[{"name":"errors","changes":{"breaking":[],"features":[],"enhancements":[],"fixed":[],"documentation":[],"dependencies":[]}}]}`
 	_, err := Validate(raw, []string{"errors"}, map[string]map[int]bool{"errors": {}})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "contributor")
@@ -118,15 +136,7 @@ func exampleMarkdown(repo string) string {
 		"\n" +
 		"- Require errors v0.8.0.\n" +
 		"\n" +
-		"## Migration Guide\n" +
-		"\n" +
-		"No migration required.\n" +
-		"\n" +
-		"## What's Changed\n" +
-		"\n" +
-		"### Enhancements\n" +
-		"\n" +
-		"* Print the validation field path by @octocat in " + repo + "/pull/121\n" +
+		"[#121 Print the validation field path](" + repo + "/pull/121) by @octocat\n" +
 		"\n" +
 		"## Full Changelog\n" +
 		"\n" +

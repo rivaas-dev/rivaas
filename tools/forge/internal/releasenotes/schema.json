@@ -25,7 +25,7 @@
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["name", "changes", "migration"],
+        "required": ["name", "changes"],
         "properties": {
           "name": {"type": "string", "minLength": 1},
           "changes": {
@@ -33,15 +33,25 @@
             "additionalProperties": false,
             "required": ["breaking", "features", "enhancements", "fixed", "documentation", "dependencies"],
             "properties": {
-              "breaking": {"type": "array", "items": {"type": "string", "minLength": 1}},
+              "breaking": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["body"],
+                  "properties": {
+                    "body": {"type": "string", "minLength": 1},
+                    "code": {"type": "string"}
+                  }
+                }
+              },
               "features": {"type": "array", "items": {"type": "string", "minLength": 1}},
               "enhancements": {"type": "array", "items": {"type": "string", "minLength": 1}},
               "fixed": {"type": "array", "items": {"type": "string", "minLength": 1}},
               "documentation": {"type": "array", "items": {"type": "string", "minLength": 1}},
               "dependencies": {"type": "array", "items": {"type": "string", "minLength": 1}}
             }
-          },
-          "migration": {"type": "array", "items": {"type": "string", "minLength": 1}}
+          }
         }
       }
     }

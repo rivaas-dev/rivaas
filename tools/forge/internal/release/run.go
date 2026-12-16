@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -246,7 +247,7 @@ func planRelease(c *nabat.Context, cfg ai.Config, repo *git.Repository, remote, 
 		ProjectTag:      project,
 	}
 	goNote := strings.Join(append(append([]string{}, goWarns...), info...), "\n")
-	drafted, _, err := releaseNotes(c, cfg, repo, modules, subjects, shas, latest, byPath, cats, ignore, goNote, doc)
+	drafted, _, err := releaseNotes(c, cfg, repo, modules, subjects, shas, latest, byPath, ignore, goNote, doc)
 	if err != nil {
 		return reviewData{}, err
 	}
@@ -302,9 +303,9 @@ func begin(ok bool, path string, plan Plan) error {
 	return Create(path, plan)
 }
 
-func releaseNotes(c *nabat.Context, cfg ai.Config, repo *git.Repository, modules []PlanModule, subjects, shas map[string][]string, latest map[string]string, byPath map[string]ModuleFile, cats []releasenotes.Category, ignore []string, goNote string, doc releasenotes.Document) (releasenotes.DraftResult, map[string]map[int]bool, error) {
+func releaseNotes(c *nabat.Context, cfg ai.Config, repo *git.Repository, modules []PlanModule, subjects, shas map[string][]string, latest map[string]string, byPath map[string]ModuleFile, ignore []string, goNote string, doc releasenotes.Document) (releasenotes.DraftResult, map[string]map[int]bool, error) {
 	if len(modules) == 0 {
-		drafted, err := releasenotes.EmptyDraft(doc.Inventory, cats, repoURL, doc.PreviousProject, doc.ProjectTag)
+		drafted, err := releasenotes.EmptyDraft(doc.Inventory, doc.Categories, repoURL, doc.PreviousProject, doc.ProjectTag)
 		return drafted, nil, err
 	}
 	token, err := github.Token()
@@ -315,7 +316,7 @@ func releaseNotes(c *nabat.Context, cfg ai.Config, repo *git.Repository, modules
 	if err != nil {
 		return releasenotes.DraftResult{}, nil, stop("%w", err)
 	}
-	return draftRelease(c, cfg, repo, modules, subjects, shas, latest, byPath, cats, ignore, goNote, doc, client, ai.Generate)
+	return draftRelease(c, cfg, repo, modules, subjects, shas, latest, byPath, ignore, goNote, doc, client, ai.Generate)
 }
 
 func goLines(ctx context.Context, repo *git.Repository, modules []PlanModule, byPath map[string]ModuleFile, latest map[string]string) ([]string, []string, error) {
@@ -533,11 +534,10 @@ func readCategories(root string) ([]releasenotes.Category, []string, error) {
 	return cats, ignore, nil
 }
 
-func keepPulls(pulls []github.Pull, cats []releasenotes.Category, ignore []string) []releasenotes.Pull {
+func keepPulls(pulls []github.Pull, ignore []string) []releasenotes.Pull {
 	out := make([]releasenotes.Pull, 0, len(pulls))
 	for _, pull := range pulls {
-		title, ok := releasenotes.AssignCategory(pull.Labels, cats, ignore)
-		if !ok {
+		if excludedLabel(pull.Labels, ignore) {
 			continue
 		}
 		out = append(out, releasenotes.Pull{
@@ -546,12 +546,19 @@ func keepPulls(pulls []github.Pull, cats []releasenotes.Category, ignore []strin
 			Author:      pull.Author,
 			URL:         pull.URL,
 			Association: pull.Association,
-			Labels:      pull.Labels,
-			Category:    title,
 		})
 	}
 
 	return out
+}
+
+func excludedLabel(labels, ignore []string) bool {
+	for _, label := range labels {
+		if slices.Contains(ignore, label) {
+			return true
+		}
+	}
+	return false
 }
 
 func newContributors(pulls []releasenotes.Pull) []string {

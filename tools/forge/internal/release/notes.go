@@ -136,12 +136,12 @@ func runPhase(c *nabat.Context, total int, title, done string, step func(context
 		nabat.WithProgressFillCharacters(nabat.ProgressFillFullBlock, nabat.ProgressEmptyLight))
 }
 
-func gatherOne(ctx context.Context, repo *git.Repository, pulls pullLister, mod PlanModule, shas []string, latest string, subjects []string, byPath map[string]ModuleFile, cats []releasenotes.Category, ignore []string) (releasenotes.PromptModule, []releasenotes.Pull, map[int]bool, error) {
+func gatherOne(ctx context.Context, repo *git.Repository, pulls pullLister, mod PlanModule, shas []string, latest string, subjects []string, byPath map[string]ModuleFile, ignore []string) (releasenotes.PromptModule, []releasenotes.Pull, map[int]bool, error) {
 	page, err := pullsForCommits(ctx, pulls, shas)
 	if err != nil {
 		return releasenotes.PromptModule{}, nil, nil, stop("%w", err)
 	}
-	kept := keepPulls(page, cats, ignore)
+	kept := keepPulls(page, ignore)
 	numbers := map[int]bool{}
 	var block strings.Builder
 	for _, pull := range kept {
@@ -184,7 +184,7 @@ func unionNumbers(numbers map[string]map[int]bool) map[int]bool {
 	return all
 }
 
-func draftRelease(c *nabat.Context, cfg ai.Config, repo *git.Repository, modules []PlanModule, subjects, shas map[string][]string, latest map[string]string, byPath map[string]ModuleFile, cats []releasenotes.Category, ignore []string, goNote string, doc releasenotes.Document, pulls pullLister, gen func(context.Context, ai.Config, string) (string, error)) (releasenotes.DraftResult, map[string]map[int]bool, error) {
+func draftRelease(c *nabat.Context, cfg ai.Config, repo *git.Repository, modules []PlanModule, subjects, shas map[string][]string, latest map[string]string, byPath map[string]ModuleFile, ignore []string, goNote string, doc releasenotes.Document, pulls pullLister, gen func(context.Context, ai.Config, string) (string, error)) (releasenotes.DraftResult, map[string]map[int]bool, error) {
 	var rawMarker [4]byte
 	if _, err := rand.Read(rawMarker[:]); err != nil {
 		return releasenotes.DraftResult{}, nil, err
@@ -196,16 +196,18 @@ func draftRelease(c *nabat.Context, cfg ai.Config, repo *git.Repository, modules
 	promptModules := make([]releasenotes.PromptModule, 0, len(modules))
 	var aggregate []releasenotes.Pull
 	seenPull := map[int]bool{}
+	byModule := map[string][]releasenotes.Pull{}
 	err := runPhase(c, len(modules), "Gathering release data", "Gathered release data for "+countNoun(len(modules), "module", "modules"), func(ctx context.Context, i int, p *nabat.Progress) error {
 		mod := modules[i]
 		p.SetDetail(phaseDetail(mod.Dir, "Reading pull requests and diff"))
-		promptMod, kept, moduleNumbers, gatherErr := gatherOne(ctx, repo, pulls, mod, shas[mod.Path], latest[mod.Path], subjects[mod.Path], byPath, cats, ignore)
+		promptMod, kept, moduleNumbers, gatherErr := gatherOne(ctx, repo, pulls, mod, shas[mod.Path], latest[mod.Path], subjects[mod.Path], byPath, ignore)
 		if gatherErr != nil {
 			return gatherErr
 		}
 		allowed = append(allowed, mod.Dir)
 		versions[mod.Dir] = mod.Version
 		numbers[mod.Dir] = moduleNumbers
+		byModule[mod.Dir] = kept
 		for _, pull := range kept {
 			aggregate = uniquePulls(aggregate, seenPull, pull)
 		}
@@ -216,7 +218,7 @@ func draftRelease(c *nabat.Context, cfg ai.Config, repo *git.Repository, modules
 	if err != nil {
 		return releasenotes.DraftResult{}, nil, err
 	}
-	doc.Pulls = aggregate
+	doc.ModulePulls = byModule
 	doc.NewContributors = newContributors(aggregate)
 	parsed := make([]releasenotes.ModelModule, 0, len(promptModules))
 	err = runPhase(c, len(promptModules)+1, "Generating release notes", "Generated release note drafts", func(ctx context.Context, i int, p *nabat.Progress) error {

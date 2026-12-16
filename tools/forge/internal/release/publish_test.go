@@ -35,7 +35,7 @@ import (
 
 func TestEmptySkipsModel(t *testing.T) {
 	t.Parallel()
-	drafted, _, err := releaseNotes(nil, ai.Config{}, nil, nil, nil, nil, nil, nil, nil, nil, "", releasenotes.Document{ProjectTag: "release-2026.12.10"})
+	drafted, _, err := releaseNotes(nil, ai.Config{}, nil, nil, nil, nil, nil, nil, nil, "", releasenotes.Document{ProjectTag: "release-2026.12.10"})
 	require.NoError(t, err)
 	assert.Contains(t, drafted.Markdown, "No module changes in this release.")
 }
@@ -240,14 +240,25 @@ func (p pushGit) RemotePeeled(context.Context, string, string) (string, string, 
 
 func TestUniquePulls(t *testing.T) {
 	t.Parallel()
-	seen := map[int]bool{}
 	first := releasenotes.Pull{Number: 12, Title: "add a sentinel"}
 	second := releasenotes.Pull{Number: 13, Title: "update errors"}
-	var got []releasenotes.Pull
-	got = uniquePulls(got, seen, first)
-	got = uniquePulls(got, seen, first)
-	got = uniquePulls(got, seen, second)
-	assert.Equal(t, []releasenotes.Pull{first, second}, got)
+	for _, tc := range []struct {
+		name     string
+		in, want []releasenotes.Pull
+	}{
+		{"repeated number", []releasenotes.Pull{first, first, second}, []releasenotes.Pull{first, second}},
+		{"distinct numbers", []releasenotes.Pull{second, first}, []releasenotes.Pull{second, first}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			seen := map[int]bool{}
+			var got []releasenotes.Pull
+			for _, pull := range tc.in {
+				got = uniquePulls(got, seen, pull)
+			}
+			assert.Equal(t, tc.want, got)
+		})
+	}
 }
 
 func TestNotesPromptCarriesVersionAndRequires(t *testing.T) {
@@ -270,15 +281,35 @@ func TestNotesPromptCarriesVersionAndRequires(t *testing.T) {
 
 func TestModuleMessageBlankLine(t *testing.T) {
 	t.Parallel()
-	got, err := ModuleMessage("errors", "v0.8.0", []string{"errors: add a sentinel for a missing field"})
-	require.NoError(t, err)
-	assert.Equal(t, "errors v0.8.0\n\n- add a sentinel for a missing field\n", got)
-	two, err := ModuleMessage("router", "v0.16.0", []string{
-		"router: add configurable request timeouts",
-		"router: remove the legacy timeout option",
-	})
-	require.NoError(t, err)
-	assert.Equal(t, "router v0.16.0\n\n- add configurable request timeouts\n\n- remove the legacy timeout option\n", two)
+	for _, tc := range []struct {
+		name, dir, version, want string
+		subjects                 []string
+	}{
+		{
+			name:     "one subject",
+			dir:      "errors",
+			version:  "v0.8.0",
+			subjects: []string{"errors: add a sentinel for a missing field"},
+			want:     "errors v0.8.0\n\n- add a sentinel for a missing field\n",
+		},
+		{
+			name:    "two subjects",
+			dir:     "router",
+			version: "v0.16.0",
+			subjects: []string{
+				"router: add configurable request timeouts",
+				"router: remove the legacy timeout option",
+			},
+			want: "router v0.16.0\n\n- add configurable request timeouts\n\n- remove the legacy timeout option\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := ModuleMessage(tc.dir, tc.version, tc.subjects)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+		})
+	}
 }
 
 func TestCommitRecordedSaveBeforeCommit(t *testing.T) {

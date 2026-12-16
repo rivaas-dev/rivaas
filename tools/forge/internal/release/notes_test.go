@@ -39,7 +39,7 @@ import (
 
 func TestReleaseNotesEmptySkipsProgress(t *testing.T) {
 	t.Parallel()
-	drafted, numbers, err := releaseNotes(nil, ai.Config{}, nil, nil, nil, nil, nil, nil, nil, nil, "", releasenotes.Document{ProjectTag: "release-2026.12.10"})
+	drafted, numbers, err := releaseNotes(nil, ai.Config{}, nil, nil, nil, nil, nil, nil, nil, "", releasenotes.Document{ProjectTag: "release-2026.12.10"})
 	require.NoError(t, err)
 	assert.Nil(t, numbers)
 	assert.Contains(t, drafted.Markdown, "No module changes in this release.")
@@ -87,7 +87,7 @@ func TestDraftReleaseCountsAndHighlightFailure(t *testing.T) {
 	app := nabat.MustNew("forge", nabat.WithIO(streams))
 	c := nabattest.Context(t, app)
 	one := map[string][]string{"rivaas.dev/binding": {"0123456789abcdef0123456789abcdef01234567"}}
-	_, _, err = draftRelease(c, cfg, repo, modules[:1], nil, one, nil, nil, noteCats(), nil, "", releasenotes.Document{}, pulls, gen)
+	_, _, err = draftRelease(c, cfg, repo, modules[:1], nil, one, nil, nil, nil, "", releasenotes.Document{}, pulls, gen)
 	require.Error(t, err)
 	assert.Equal(t, 1, gathers)
 	assert.Equal(t, 2, notes)
@@ -130,7 +130,7 @@ func TestDraftReleaseCountsAndHighlightFailure(t *testing.T) {
 	for _, mod := range modules {
 		shas[mod.Path] = []string{"0123456789abcdef0123456789abcdef01234567"}
 	}
-	drafted, _, err := draftRelease(c, cfg, repo, modules, nil, shas, nil, nil, noteCats(), nil, "", releasenotes.Document{}, pulls, gen)
+	drafted, _, err := draftRelease(c, cfg, repo, modules, nil, shas, nil, nil, nil, "", releasenotes.Document{}, pulls, gen)
 	require.NoError(t, err)
 	assert.Equal(t, 4, gathers)
 	assert.Equal(t, 5, notes)
@@ -248,17 +248,20 @@ func TestRequestNotesSendsLowEffort(t *testing.T) {
 		HTTP:     srv.Client(),
 		BaseURL:  srv.URL + "/v1",
 	}
-	for i, tc := range []struct {
+	for _, tc := range []struct {
 		prompt, task string
 	}{
 		{"RIVAAS_TASK=release-notes\nbinding", "release-notes"},
 		{"RIVAAS_TASK=release-highlights\nsummary", "release-highlights"},
 	} {
-		got, err := requestNotes(context.Background(), cfg, tc.prompt, ai.Generate)
-		require.NoError(t, err)
-		assert.Equal(t, "ok", got)
-		assert.Equal(t, tc.task, tasks[i])
-		assert.Equal(t, "low", efforts[i])
+		t.Run(tc.task, func(t *testing.T) {
+			got, err := requestNotes(context.Background(), cfg, tc.prompt, ai.Generate)
+			require.NoError(t, err)
+			assert.Equal(t, "ok", got)
+			require.NotEmpty(t, tasks)
+			assert.Equal(t, tc.task, tasks[len(tasks)-1])
+			assert.Equal(t, "low", efforts[len(efforts)-1])
+		})
 	}
 }
 
@@ -337,14 +340,13 @@ func TestPhaseDetailCounts(t *testing.T) {
 		{"binding", "Reading pull requests and diff", "binding · Reading pull requests and diff"},
 		{"Highlights", "Summarizing the release", "Highlights · Summarizing the release"},
 	} {
-		assert.Equal(t, tc.want, phaseDetail(tc.name, tc.action))
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tc.want, phaseDetail(tc.name, tc.action))
+		})
 	}
 }
 
-func noteCats() []releasenotes.Category {
-	return []releasenotes.Category{{Title: "New Features", Labels: []string{"feature"}}}
-}
-
 func moduleJSON(name string) string {
-	return fmt.Sprintf(`{"name":%q,"changes":{"breaking":[],"features":[],"enhancements":[],"fixed":[],"documentation":[],"dependencies":[]},"migration":[]}`, name)
+	return fmt.Sprintf(`{"name":%q,"changes":{"breaking":[],"features":[],"enhancements":[],"fixed":[],"documentation":[],"dependencies":[]}}`, name)
 }

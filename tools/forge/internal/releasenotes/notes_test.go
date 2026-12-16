@@ -47,74 +47,109 @@ func TestHighlightsPromptUsesModuleNotes(t *testing.T) {
 
 	text := HighlightsPrompt("RIVAAS_DATA_test", []ModelModule{{
 		Name: "app",
-		Changes: map[string][]string{
-			"breaking":      {},
-			"features":      {"Add a sentinel for a missing field"},
-			"enhancements":  {},
-			"fixed":         {},
-			"documentation": {},
-			"dependencies":  {},
+		Changes: ModelChanges{
+			Features: []string{"Add a sentinel for a missing field"},
 		},
-		Migration: []string{},
 	}})
 	assert.Contains(t, text, "features: Add a sentinel for a missing field")
 	assert.NotContains(t, text, "diff:")
 	assert.Contains(t, text, "highlights")
 }
 
-func TestParseModuleAndHighlights(t *testing.T) {
+func TestParseModule(t *testing.T) {
 	t.Parallel()
-
-	raw := `{
-		"name": "app",
-		"changes": {
-			"breaking": [],
-			"features": ["Add a sentinel for a missing field"],
-			"enhancements": [],
-			"fixed": [],
-			"documentation": [],
-			"dependencies": []
+	full := moduleObject("app", `"features": ["Add a sentinel for a missing field"]`)
+	want := ModelModule{
+		Name: "app",
+		Changes: ModelChanges{
+			Breaking:      []Breaking{},
+			Features:      []string{"Add a sentinel for a missing field"},
+			Enhancements:  []string{},
+			Fixed:         []string{},
+			Documentation: []string{},
+			Dependencies:  []string{},
 		},
-		"migration": []
-	}`
-	mod, err := ParseModule(raw, "app", map[int]bool{12: true})
-	require.NoError(t, err)
-	assert.Equal(t, "app", mod.Name)
+	}
+	for _, tc := range []struct {
+		name, raw string
+	}{
+		{"features", full},
+		{"omitted category", strings.Replace(full, `"fixed": [],`, "", 1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := ParseModule(tc.raw, "app", nil)
+			require.NoError(t, err)
+			assert.Equal(t, want, got)
+		})
+	}
+}
 
-	_, err = ParseModule(raw, "errors", map[int]bool{})
-	require.Error(t, err)
+func TestParseModulePullNumbers(t *testing.T) {
+	t.Parallel()
+	raw := moduleObject("app", `"features": ["See #12"]`)
+	for _, tc := range []struct {
+		name  string
+		pulls map[int]bool
+		fail  bool
+	}{
+		{"missing", nil, true},
+		{"listed", map[int]bool{12: true}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := ParseModule(raw, "app", tc.pulls)
+			if tc.fail {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
 
-	missing := strings.Replace(raw, `"fixed": [],`, "", 1)
-	filled, err := ParseModule(missing, "app", nil)
-	require.NoError(t, err)
-	assert.Empty(t, filled.Changes["fixed"])
-	assert.Empty(t, filled.Changes["documentation"])
-
-	withPR := strings.Replace(raw, "Add a sentinel for a missing field", "See #12", 1)
-	_, err = ParseModule(withPR, "app", map[int]bool{})
-	require.Error(t, err)
-	_, err = ParseModule(withPR, "app", map[int]bool{12: true})
-	require.NoError(t, err)
-
-	_, err = ParseModule(strings.Replace(raw, "Add a sentinel", "Add a sentinel @ada", 1), "app", nil)
-	require.Error(t, err)
-
-	_, err = ParseModule(strings.Replace(raw, `"name": "app"`, `"name": "app", "version": "v0.22.0", "previous": "v0.21.0"`, 1), "app", nil)
-	require.Error(t, err)
-
-	_, err = ParseModule(strings.Replace(raw, `"name": "app"`, `"name": "app", "summary": "no"`, 1), "app", nil)
-	require.Error(t, err)
-
-	highlights, err := ParseHighlights(`{"highlights":[{"title":"Missing field","body":"A new sentinel reports a missing field","code":"errors.ErrMissing"}]}`, nil)
-	require.NoError(t, err)
-	assert.Equal(t, []Highlight{{Title: "Missing field", Body: "A new sentinel reports a missing field", Code: "errors.ErrMissing"}}, highlights)
-
-	_, err = ParseHighlights(`{"highlights":[{"title":"Pull","body":"See #12"}]}`, nil)
-	require.Error(t, err)
-	_, err = ParseHighlights(`{"highlights":[{"title":"Pull","body":"See #12"}]}`, map[int]bool{12: true})
-	require.NoError(t, err)
-	_, err = ParseHighlights(`{"highlights":[{"title":"Broken","body":"one\ntwo"}]}`, nil)
-	require.Error(t, err)
+func TestParseHighlights(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		raw   string
+		pulls map[int]bool
+		want  []Highlight
+		fail  bool
+	}{
+		{
+			name: "usage example",
+			raw:  `{"highlights":[{"title":"Missing field","body":"A new sentinel reports a missing field","code":"errors.ErrMissing"}]}`,
+			want: []Highlight{{Title: "Missing field", Body: "A new sentinel reports a missing field", Code: "errors.ErrMissing"}},
+		},
+		{
+			name: "unknown pull",
+			raw:  `{"highlights":[{"title":"Pull","body":"See #12"}]}`,
+			fail: true,
+		},
+		{
+			name:  "known pull",
+			raw:   `{"highlights":[{"title":"Pull","body":"See #12"}]}`,
+			pulls: map[int]bool{12: true},
+			want:  []Highlight{{Title: "Pull", Body: "See #12"}},
+		},
+		{
+			name: "newline in body",
+			raw:  `{"highlights":[{"title":"Broken","body":"one\ntwo"}]}`,
+			fail: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := ParseHighlights(tc.raw, tc.pulls)
+			if tc.fail {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+		})
+	}
 }
 
 func TestCollapseKeepsBreakingAndDropsDirectiveNotes(t *testing.T) {
@@ -122,27 +157,19 @@ func TestCollapseKeepsBreakingAndDropsDirectiveNotes(t *testing.T) {
 	raw := `{
 		"name": "app",
 		"changes": {
-			"breaking": ["BindStrict was removed."],
+			"breaking": [{"body": "BindStrict was removed.", "code": "binding.Bind()"}],
 			"features": ["` + "`BindStrict`" + ` was removed."],
 			"enhancements": [],
 			"fixed": [],
 			"documentation": [],
 			"dependencies": ["The module requires Go 1.27.", "Update binding to v0.9.1."]
-		},
-		"migration": []
+		}
 	}`
 	mod, err := ParseModule(raw, "app", nil)
 	require.NoError(t, err)
-	for _, tc := range []struct {
-		key  string
-		want []string
-	}{
-		{"breaking", []string{"BindStrict was removed."}},
-		{"features", []string{}},
-		{"dependencies", []string{"Update binding to v0.9.1."}},
-	} {
-		assert.Equal(t, tc.want, mod.Changes[tc.key])
-	}
+	assert.Equal(t, []Breaking{{Body: "BindStrict was removed.", Code: "binding.Bind()"}}, mod.Changes.Breaking)
+	assert.Empty(t, mod.Changes.Features)
+	assert.Equal(t, []string{"Update binding to v0.9.1."}, mod.Changes.Dependencies)
 
 	kept := DropCopiedHighlights([]Highlight{
 		{Title: "Binding", Body: "`BindStrict` was removed."},
@@ -153,20 +180,44 @@ func TestCollapseKeepsBreakingAndDropsDirectiveNotes(t *testing.T) {
 
 func TestParseModuleRejectsExtraFields(t *testing.T) {
 	t.Parallel()
-	body := `"changes":{"breaking":[],"features":[],"enhancements":[],"fixed":[],"documentation":[],"dependencies":[]},"migration":[]`
+	body := `"changes":{"breaking":[],"features":[],"enhancements":[],"fixed":[],"documentation":[],"dependencies":[]}`
 	for _, tc := range []struct {
-		name, raw string
+		name, module, raw string
 	}{
-		{"flat breaking", `{"name":"openapi","breaking":["Operation was renamed."],"migration":[]}`},
-		{"version", `{"name":"openapi","version":"v0.22.0",` + body + `}`},
-		{"previous", `{"name":"openapi","previous":"v0.21.0",` + body + `}`},
+		{"flat breaking", "openapi", `{"name":"openapi","breaking":["Operation was renamed."]}`},
+		{"string breaking", "openapi", `{"name":"openapi","changes":{"breaking":["Operation was renamed."],"features":[],"enhancements":[],"fixed":[],"documentation":[],"dependencies":[]}}`},
+		{"migration", "openapi", `{"name":"openapi",` + body + `,"migration":["Do this."]}`},
+		{"version", "openapi", `{"name":"openapi","version":"v0.22.0",` + body + `}`},
+		{"previous", "openapi", `{"name":"openapi","previous":"v0.21.0",` + body + `}`},
+		{"summary", "openapi", `{"name":"openapi","summary":"no",` + body + `}`},
+		{"contributor", "app", `{"name":"app","changes":{"breaking":[],"features":["Add a sentinel @ada"],"enhancements":[],"fixed":[],"documentation":[],"dependencies":[]}}`},
+		{"wrong name", "errors", moduleObject("app", "")},
+		{"breaking newline", "openapi", `{"name":"openapi","changes":{"breaking":[{"body":"one\ntwo"}],"features":[],"enhancements":[],"fixed":[],"documentation":[],"dependencies":[]}}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			_, err := ParseModule(tc.raw, "openapi", nil)
+			_, err := ParseModule(tc.raw, tc.module, nil)
 			require.Error(t, err)
 		})
 	}
+}
+
+func moduleObject(name, extra string) string {
+	features := `"features": []`
+	if extra != "" {
+		features = extra
+	}
+	return `{
+		"name": "` + name + `",
+		"changes": {
+			"breaking": [],
+			` + features + `,
+			"enhancements": [],
+			"fixed": [],
+			"documentation": [],
+			"dependencies": []
+		}
+	}`
 }
 
 func TestDirectiveNote(t *testing.T) {
