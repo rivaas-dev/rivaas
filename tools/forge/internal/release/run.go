@@ -138,7 +138,6 @@ func reviewAndPublish(c *nabat.Context, repo *git.Repository, state string, view
 	if err != nil {
 		return stop("load checkpoint: %w", err)
 	}
-	c.Println("Publication has started.")
 	return publishLoaded(c, repo, state, token, &cp, view, gen, ui, draft, remove)
 }
 

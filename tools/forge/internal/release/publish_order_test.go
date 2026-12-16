@@ -59,6 +59,10 @@ func TestPublishOrderOneCommit(t *testing.T) {
 	assert.Equal(t, 1, strings.Count(downloads, "rivaas.dev/app@v0.13.0"))
 	assert.Equal(t, 1, strings.Count(downloads, "rivaas.dev/binding@v0.9.1"))
 	assert.Equal(t, 1, strings.Count(downloads, "rivaas.dev/router@v0.16.0"))
+	assert.Contains(t, env.output(), "Dependency commit · app")
+	assert.Contains(t, env.output(), "rivaas.dev/binding  v0.9.0  ->  v0.9.1")
+	assert.Contains(t, env.output(), "rivaas.dev/router  v0.15.1  ->  v0.16.0")
+	assert.Contains(t, env.output(), "Published")
 }
 
 func TestPublishEditorAndDecline(t *testing.T) {

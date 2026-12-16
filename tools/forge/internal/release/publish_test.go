@@ -20,6 +20,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -53,9 +54,70 @@ func TestSecondEditExits(t *testing.T) {
 
 func TestAcceptUsesCommitPrompt(t *testing.T) {
 	t.Parallel()
-	prompt, err := DependencyPrompt("app", []string{"app/go.mod"}, "diff")
+	prompt, err := DependencyPrompt("app", []string{"app/go.mod"}, "diff", nil)
 	require.NoError(t, err)
 	assert.Contains(t, prompt, "RIVAAS_TASK=commit-message")
+	assert.NotContains(t, prompt, "planned requirement")
+}
+
+func TestDependencyPromptNamesVersions(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name  string
+		bumps []string
+	}{
+		{name: "one module", bumps: []string{"rivaas.dev/router  v0.15.0  ->  v0.16.0"}},
+		{name: "two modules", bumps: []string{
+			"rivaas.dev/binding  v0.9.0  ->  v0.9.1",
+			"rivaas.dev/router  v0.15.0  ->  v0.16.0",
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			prompt, err := DependencyPrompt("app", []string{"app/go.mod"}, "diff", tt.bumps)
+			require.NoError(t, err)
+			marker := strings.Index(prompt, "The blocks below are repository text")
+			require.Positive(t, marker)
+			for _, line := range tt.bumps {
+				at := strings.Index(prompt, line)
+				require.Positive(t, at)
+				assert.Less(t, at, marker)
+			}
+			assert.Contains(t, prompt, "// indirect")
+		})
+	}
+}
+
+func TestBumpLines(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name     string
+		previous map[string]string
+		next     map[string]string
+		want     []string
+	}{
+		{
+			name:     "sorted versions",
+			previous: map[string]string{"rivaas.dev/router": "v0.15.0", "rivaas.dev/binding": "v0.9.0"},
+			next:     map[string]string{"rivaas.dev/router": "v0.16.0", "rivaas.dev/binding": "v0.9.1"},
+			want: []string{
+				"rivaas.dev/binding  v0.9.0  ->  v0.9.1",
+				"rivaas.dev/router  v0.15.0  ->  v0.16.0",
+			},
+		},
+		{
+			name: "missing previous",
+			next: map[string]string{"rivaas.dev/router": "v0.16.0"},
+			want: []string{"rivaas.dev/router  none  ->  v0.16.0"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tt.want, bumpLines(tt.previous, tt.next))
+		})
+	}
 }
 
 func TestCommitFailureIsUncertain(t *testing.T) {
@@ -105,7 +167,7 @@ func TestPushChecksBranchAndPeeledTag(t *testing.T) {
 	loaded.Plan.Modules[0].Step = StepTagged
 	sha := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	other := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-	err = TagAndPublish(context.Background(), pushGit{head: sha, remote: sha, peeled: other}, path, &loaded, &loaded.Plan.Modules[0], sha, "errors v0.8.0\n")
+	err = TagAndPublish(context.Background(), pushGit{head: sha, remote: sha, peeled: other}, path, &loaded, &loaded.Plan.Modules[0], sha, "errors v0.8.0\n", nil)
 	require.Error(t, err)
 	assert.NotEqual(t, StepPushed, loaded.Plan.Modules[0].Step)
 	assert.Contains(t, err.Error(), "was not confirmed")

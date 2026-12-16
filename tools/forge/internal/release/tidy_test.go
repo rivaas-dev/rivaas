@@ -20,6 +20,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -77,6 +78,47 @@ func TestTidyKeepsRequireAndReplace(t *testing.T) {
 	assert.Equal(t, "v0.2.0", version)
 	require.NotEmpty(t, file.Replace)
 	assert.Equal(t, "../errors", file.Replace[0].New.Path)
+}
+
+func TestRewriteKeepsDirectBlock(t *testing.T) {
+	t.Parallel()
+	const original = "module example.com/app\n\ngo 1.27.0\n\nrequire (\n\texample.com/direct v0.1.0\n\texample.com/errors v0.1.0\n)\n\nrequire (\n\texample.com/extra v1.0.0 // indirect\n)\n\nreplace example.com/errors => ../errors\n"
+	tests := []struct {
+		name     string
+		requires map[string]string
+		path     string
+		version  string
+	}{
+		{name: "existing direct", requires: map[string]string{"example.com/errors": "v0.2.0"}, path: "example.com/errors", version: "v0.2.0"},
+		{name: "other direct", requires: map[string]string{"example.com/direct": "v0.3.0"}, path: "example.com/direct", version: "v0.3.0"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := RewriteInPlace([]byte(original), tt.requires)
+			require.NoError(t, err)
+			text := string(got)
+			file, err := modfile.Parse("go.mod", got, nil)
+			require.NoError(t, err)
+			var found *modfile.Require
+			for _, req := range file.Require {
+				if req.Mod.Path == tt.path {
+					found = req
+				}
+			}
+			require.NotNil(t, found)
+			assert.Equal(t, tt.version, found.Mod.Version)
+			assert.False(t, found.Indirect)
+			lineAt := strings.Index(text, tt.path+" "+tt.version)
+			require.GreaterOrEqual(t, lineAt, 0)
+			line := text[lineAt:]
+			end := strings.IndexByte(line, '\n')
+			require.GreaterOrEqual(t, end, 0)
+			assert.NotContains(t, line[:end], "// indirect")
+			assert.Less(t, lineAt, strings.Index(text, "example.com/extra"))
+			assert.Contains(t, text, "replace example.com/errors => ../errors")
+		})
+	}
 }
 
 func TestCommitPathsAreModuleFiles(t *testing.T) {

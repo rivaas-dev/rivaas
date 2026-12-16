@@ -97,17 +97,10 @@ func RewriteInPlace(data []byte, requires map[string]string) ([]byte, error) {
 	return setRequires(file, requires)
 }
 
+// setRequires changes the version on the existing line.
+// Drop then add appends it to the indirect block, and tidy leaves it there.
 func setRequires(file *modfile.File, requires map[string]string) ([]byte, error) {
-	existing := map[string]bool{}
-	for _, req := range file.Require {
-		existing[req.Mod.Path] = true
-	}
 	for path, version := range requires {
-		if existing[path] {
-			if err := file.DropRequire(path); err != nil {
-				return nil, err
-			}
-		}
 		if err := file.AddRequire(path, version); err != nil {
 			return nil, err
 		}
