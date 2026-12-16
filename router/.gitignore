@@ -1,4 +1,6 @@
-# Ignore all files in the examples directory (e.g. built binaries)
+# Ignore built binaries in examples.
 examples/**
-# Keep only files with extensions (source and config: main.go, go.mod, README.md, etc.)
+# Git does not apply a file exception inside an ignored directory.
+!examples/**/
+# Keep source and config: main.go, go.mod, README.md.
 !examples/**/*.*
