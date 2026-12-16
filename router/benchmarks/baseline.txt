@@ -1,22 +1,23 @@
+WARNING: sonic/ast only supports (go1.17~1.26 and amd64 CPU) or (go1.20~1.26 and arm64 CPU), but your environment is not suitable and will fallback to encoding/json
 init global config instance failed. If you do not use this, just ignore it.  open conf/app.conf: no such file or directory
 goos: linux
 goarch: amd64
 pkg: rivaas.dev/router/benchmarks
-cpu: AMD EPYC 7763 64-Core Processor                
-BenchmarkStatic/Rivaas-4         	23727285	        48.02 ns/op	       0 B/op	       0 allocs/op
-BenchmarkStatic/Rivaas-4         	25105731	        47.74 ns/op	       0 B/op	       0 allocs/op
-BenchmarkStatic/Rivaas-4         	25093755	        47.75 ns/op	       0 B/op	       0 allocs/op
-BenchmarkStatic/Rivaas-4         	24653674	        49.30 ns/op	       0 B/op	       0 allocs/op
-BenchmarkStatic/Rivaas-4         	24341884	        49.69 ns/op	       0 B/op	       0 allocs/op
-BenchmarkOneParam/Rivaas-4       	14356077	        83.94 ns/op	       0 B/op	       0 allocs/op
-BenchmarkOneParam/Rivaas-4       	14300289	        83.94 ns/op	       0 B/op	       0 allocs/op
-BenchmarkOneParam/Rivaas-4       	14261854	        83.39 ns/op	       0 B/op	       0 allocs/op
-BenchmarkOneParam/Rivaas-4       	14313674	        84.26 ns/op	       0 B/op	       0 allocs/op
-BenchmarkOneParam/Rivaas-4       	14125070	        84.88 ns/op	       0 B/op	       0 allocs/op
-BenchmarkTwoParams/Rivaas-4      	 8844546	       139.1 ns/op	       0 B/op	       0 allocs/op
-BenchmarkTwoParams/Rivaas-4      	 8810535	       140.5 ns/op	       0 B/op	       0 allocs/op
-BenchmarkTwoParams/Rivaas-4      	 8336836	       139.4 ns/op	       0 B/op	       0 allocs/op
-BenchmarkTwoParams/Rivaas-4      	 8345065	       139.4 ns/op	       0 B/op	       0 allocs/op
-BenchmarkTwoParams/Rivaas-4      	 8873362	       135.1 ns/op	       0 B/op	       0 allocs/op
+cpu: AMD EPYC 9V74 80-Core Processor                
+BenchmarkStatic/Rivaas-4         	33016384	        37.56 ns/op	       0 B/op	       0 allocs/op
+BenchmarkStatic/Rivaas-4         	34740522	        35.01 ns/op	       0 B/op	       0 allocs/op
+BenchmarkStatic/Rivaas-4         	34671867	        34.94 ns/op	       0 B/op	       0 allocs/op
+BenchmarkStatic/Rivaas-4         	34739097	        35.25 ns/op	       0 B/op	       0 allocs/op
+BenchmarkStatic/Rivaas-4         	34694295	        34.86 ns/op	       0 B/op	       0 allocs/op
+BenchmarkOneParam/Rivaas-4       	20691445	        59.48 ns/op	       0 B/op	       0 allocs/op
+BenchmarkOneParam/Rivaas-4       	20864618	        59.30 ns/op	       0 B/op	       0 allocs/op
+BenchmarkOneParam/Rivaas-4       	20807896	        57.29 ns/op	       0 B/op	       0 allocs/op
+BenchmarkOneParam/Rivaas-4       	20846484	        57.97 ns/op	       0 B/op	       0 allocs/op
+BenchmarkOneParam/Rivaas-4       	20882802	        58.34 ns/op	       0 B/op	       0 allocs/op
+BenchmarkTwoParams/Rivaas-4      	13178799	        92.78 ns/op	       0 B/op	       0 allocs/op
+BenchmarkTwoParams/Rivaas-4      	13251590	        92.93 ns/op	       0 B/op	       0 allocs/op
+BenchmarkTwoParams/Rivaas-4      	13263177	        91.03 ns/op	       0 B/op	       0 allocs/op
+BenchmarkTwoParams/Rivaas-4      	13334216	        90.81 ns/op	       0 B/op	       0 allocs/op
+BenchmarkTwoParams/Rivaas-4      	13305836	        92.26 ns/op	       0 B/op	       0 allocs/op
 PASS
-ok  	rivaas.dev/router/benchmarks	17.990s
+ok  	rivaas.dev/router/benchmarks	18.309s
