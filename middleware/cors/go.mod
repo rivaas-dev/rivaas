@@ -4,7 +4,7 @@ go 1.26.0
 
 require (
 	github.com/stretchr/testify v1.11.1
-	rivaas.dev/router v0.15.0
+	rivaas.dev/router v0.16.0
 )
 
 require (
