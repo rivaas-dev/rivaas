@@ -1,4 +1,6 @@
-# Ignore all files under any middleware example directory (e.g. built binaries)
+# Ignore built binaries in any middleware example.
 **/example/**
-# Keep only files with extensions (main.go, go.mod, go.sum, etc.)
+# Git does not apply a file exception inside an ignored directory.
+!**/example/**/
+# Keep source and config: main.go, go.mod, go.sum.
 !**/example/**/*.*
