@@ -5,7 +5,7 @@ go 1.26.0
 require (
 	rivaas.dev/middleware/accesslog v0.0.0
 	rivaas.dev/middleware/requestid v0.0.0
-	rivaas.dev/router v0.15.0
+	rivaas.dev/router v0.16.0
 )
 
 require (
