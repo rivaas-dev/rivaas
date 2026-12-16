@@ -5,7 +5,7 @@ go 1.26.0
 require (
 	rivaas.dev/binding v0.0.0
 	rivaas.dev/middleware/bodylimit v0.0.0
-	rivaas.dev/router v0.15.0
+	rivaas.dev/router v0.16.0
 )
 
 require (
