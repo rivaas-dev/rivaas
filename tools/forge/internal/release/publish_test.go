@@ -300,12 +300,38 @@ func TestModuleMessageBlankLine(t *testing.T) {
 				"router: add configurable request timeouts",
 				"router: remove the legacy timeout option",
 			},
-			want: "router v0.16.0\n\n- add configurable request timeouts\n\n- remove the legacy timeout option\n",
+			want: "router v0.16.0\n\n- add configurable request timeouts\n- remove the legacy timeout option\n",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			got, err := ModuleMessage(tc.dir, tc.version, tc.subjects)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestProjectMessageBlankLine(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		modules []TagModule
+		want    string
+	}{
+		{name: "no modules", want: "Rivaas 2026.12.16\n"},
+		{
+			name: "two modules",
+			modules: []TagModule{
+				{Name: "binding", Version: "v0.10.0"},
+				{Name: "config", Version: "v0.6.1"},
+			},
+			want: "Rivaas 2026.12.16\n\n- binding v0.10.0\n- config v0.6.1\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := ProjectMessage("2026.12.16", tc.modules)
 			require.NoError(t, err)
 			assert.Equal(t, tc.want, got)
 		})
