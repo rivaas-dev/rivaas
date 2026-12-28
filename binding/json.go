@@ -134,12 +134,18 @@ func bindJSONReaderInternal(out any, r io.Reader, cfg *config) error {
 	}
 
 	// Fast path: no unknown-field detection, no defaults — stream decode.
-	decoder := json.NewDecoder(r)
+	// Track reader failures so an I/O error from r is returned unchanged,
+	// as on the buffered path, instead of being reported as invalid JSON.
+	tracked := &errorRecordingReader{r: r}
+	decoder := json.NewDecoder(tracked)
 	if cfg.jsonUseNumber {
 		decoder.UseNumber()
 	}
 	if err := decoder.Decode(out); err != nil {
 		cfg.trackError()
+		if tracked.err != nil && errors.Is(err, tracked.err) {
+			return err
+		}
 		return wrapJSONDecodeError(err)
 	}
 
@@ -246,6 +252,22 @@ func bindJSONWithWarnings(ctx context.Context, out any, body []byte, cfg *config
 	}
 
 	return nil
+}
+
+// errorRecordingReader remembers the first non-EOF error returned by the
+// wrapped reader. The streaming decode path uses it to return reader I/O
+// failures unchanged instead of wrapping them as malformed JSON.
+type errorRecordingReader struct {
+	r   io.Reader
+	err error
+}
+
+func (er *errorRecordingReader) Read(p []byte) (int, error) {
+	n, err := er.r.Read(p)
+	if err != nil && !errors.Is(err, io.EOF) && er.err == nil {
+		er.err = err
+	}
+	return n, err
 }
 
 // errorType is implemented by errors that declare their own HTTP status,

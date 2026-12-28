@@ -24,6 +24,8 @@ import (
 	"io"
 	"net"
 	"net/url"
+	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -1169,6 +1171,72 @@ func TestBindJSON_PreservesClassifiedErrors(t *testing.T) {
 
 			_, err := JSONReader[classifiedPayload](classifiedReader{}, policy.opts...)
 			check(t, err)
+		})
+	}
+}
+
+// failingReader returns a partial JSON object and then fails with an ordinary
+// I/O error that declares no HTTP status.
+type failingReader struct {
+	data []byte
+	err  error
+	done bool
+}
+
+func (r *failingReader) Read(p []byte) (int, error) {
+	if !r.done && len(r.data) > 0 {
+		n := copy(p, r.data)
+		r.data = r.data[n:]
+		return n, nil
+	}
+	r.done = true
+	return 0, r.err
+}
+
+type readerIOPayload struct {
+	Value string `json:"value"`
+}
+
+// TestBindJSON_PreservesReaderIOErrors tests that an unclassified reader
+// failure is returned unchanged on the streaming path, as it is on the
+// buffered paths, and is not reported as invalid JSON.
+func TestBindJSON_PreservesReaderIOErrors(t *testing.T) {
+	t.Parallel()
+
+	policies := []struct {
+		name string
+		opts []Option
+	}{
+		{name: "default", opts: nil},
+		{name: "unknown warn", opts: []Option{WithUnknownFields(UnknownWarn)}},
+		{name: "unknown error", opts: []Option{WithUnknownFields(UnknownError)}},
+	}
+
+	for _, policy := range policies {
+		t.Run(policy.name, func(t *testing.T) {
+			t.Parallel()
+
+			ioErr := &os.PathError{Op: "read", Path: "body", Err: os.ErrPermission}
+
+			_, err := JSONReader[readerIOPayload](&failingReader{data: []byte(`{"value":`), err: ioErr}, policy.opts...)
+			require.Error(t, err)
+			var pathErr *os.PathError
+			require.ErrorAs(t, err, &pathErr)
+			assert.ErrorIs(t, err, os.ErrPermission)
+			var decodeErr *JSONDecodeError
+			assert.NotErrorAs(t, err, &decodeErr)
+
+			var out readerIOPayload
+			err = JSONReaderTo(&failingReader{data: []byte(`{"value":`), err: ioErr}, &out, policy.opts...)
+			require.Error(t, err)
+			require.ErrorAs(t, err, &pathErr)
+			assert.NotErrorAs(t, err, &decodeErr)
+
+			// Truncated JSON with a normal EOF is still invalid JSON (400).
+			_, truncErr := JSONReader[readerIOPayload](strings.NewReader(`{"value":`), policy.opts...)
+			require.Error(t, truncErr)
+			require.ErrorAs(t, truncErr, &decodeErr)
+			assert.Equal(t, 400, decodeErr.HTTPStatus())
 		})
 	}
 }
