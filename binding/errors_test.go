@@ -395,6 +395,19 @@ func TestUnknownFieldError_Error(t *testing.T) {
 	})
 }
 
+// TestJSONDecodeError_HTTPStatus_Code tests JSONDecodeError interface methods.
+func TestJSONDecodeError_HTTPStatus_Code(t *testing.T) {
+	t.Parallel()
+
+	inner := assert.AnError
+	err := &JSONDecodeError{Err: inner}
+
+	assert.Equal(t, inner.Error(), err.Error())
+	assert.ErrorIs(t, err, inner)
+	assert.Equal(t, 400, err.HTTPStatus())
+	assert.Equal(t, "invalid_json", err.Code())
+}
+
 // TestUnknownFieldError_HTTPStatus_Code tests UnknownFieldError interface methods.
 func TestUnknownFieldError_HTTPStatus_Code(t *testing.T) {
 	t.Parallel()

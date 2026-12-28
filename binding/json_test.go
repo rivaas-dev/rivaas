@@ -18,8 +18,14 @@ package binding
 
 import (
 	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
 	"net"
 	"net/url"
+	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -139,6 +145,100 @@ func TestBindJSON_ErrorCases(t *testing.T) {
 				require.NoError(t, err)
 			}
 		})
+	}
+}
+
+// TestBindJSON_DecodeErrorStatus tests that JSON decoding failures report HTTP 400
+// and keep the encoding/json error reachable.
+func TestBindJSON_DecodeErrorStatus(t *testing.T) {
+	t.Parallel()
+
+	type User struct {
+		Name string `json:"name"`
+	}
+
+	tests := []struct {
+		name  string
+		body  string
+		check func(t *testing.T, err error)
+	}{
+		{
+			name: "wrong type",
+			body: `{"name": 1}`,
+			check: func(t *testing.T, err error) {
+				t.Helper()
+				var typeErr *json.UnmarshalTypeError
+				require.ErrorAs(t, err, &typeErr)
+				assert.Equal(t, "name", typeErr.Field)
+			},
+		},
+		{
+			name: "malformed JSON",
+			body: `not json`,
+			check: func(t *testing.T, err error) {
+				t.Helper()
+				var syntaxErr *json.SyntaxError
+				require.ErrorAs(t, err, &syntaxErr)
+			},
+		},
+		{
+			name: "truncated JSON",
+			body: `{"name":`,
+			check: func(t *testing.T, err error) {
+				t.Helper()
+				var syntaxErr *json.SyntaxError
+				if !errors.As(err, &syntaxErr) {
+					require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+				}
+			},
+		},
+		{
+			name: "empty body",
+			body: ``,
+			check: func(t *testing.T, err error) {
+				t.Helper()
+				var syntaxErr *json.SyntaxError
+				if !errors.As(err, &syntaxErr) {
+					require.ErrorIs(t, err, io.EOF)
+				}
+			},
+		},
+	}
+
+	policies := []struct {
+		name string
+		opts []Option
+	}{
+		{name: "default", opts: nil},
+		{name: "unknown warn", opts: []Option{WithUnknownFields(UnknownWarn)}},
+		{name: "unknown error", opts: []Option{WithUnknownFields(UnknownError)}},
+	}
+
+	for _, tt := range tests {
+		for _, policy := range policies {
+			t.Run(tt.name+"/"+policy.name, func(t *testing.T) {
+				t.Parallel()
+
+				var user User
+				err := JSONTo([]byte(tt.body), &user, policy.opts...)
+				require.Error(t, err)
+
+				var decodeErr *JSONDecodeError
+				require.ErrorAs(t, err, &decodeErr)
+				assert.Equal(t, 400, decodeErr.HTTPStatus())
+				assert.Equal(t, "invalid_json", decodeErr.Code())
+				tt.check(t, err)
+
+				_, readerErr := JSONReader[User](bytes.NewReader([]byte(tt.body)), policy.opts...)
+				require.Error(t, readerErr)
+
+				var readerDecodeErr *JSONDecodeError
+				require.ErrorAs(t, readerErr, &readerDecodeErr)
+				assert.Equal(t, 400, readerDecodeErr.HTTPStatus())
+				assert.Equal(t, "invalid_json", readerDecodeErr.Code())
+				tt.check(t, readerErr)
+			})
+		}
 	}
 }
 
@@ -975,4 +1075,282 @@ func TestBindJSON_Defaults_JSONTo(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "db.internal", p.Host)
 	assert.Equal(t, 3000, p.Port)
+}
+
+// classifiedDecodeError is an error that declares its own HTTP status, like
+// an error wrapped with rivaas.dev/errors.WithStatus.
+type classifiedDecodeError struct {
+	status int
+	err    error
+}
+
+func (e *classifiedDecodeError) Error() string   { return e.err.Error() }
+func (e *classifiedDecodeError) Unwrap() error   { return e.err }
+func (e *classifiedDecodeError) HTTPStatus() int { return e.status }
+
+// classifiedPayload always fails to decode with a classified error.
+type classifiedPayload struct {
+	Value string `json:"value"`
+}
+
+func (p *classifiedPayload) UnmarshalJSON([]byte) error {
+	return &classifiedDecodeError{status: 503, err: errors.New("upstream unavailable")}
+}
+
+// classifiedWrappedPayload fails to decode with a wrapped classified error.
+type classifiedWrappedPayload struct {
+	Value string `json:"value"`
+}
+
+func (p *classifiedWrappedPayload) UnmarshalJSON([]byte) error {
+	return fmt.Errorf("decode: %w", &classifiedDecodeError{status: 503, err: errors.New("upstream unavailable")})
+}
+
+// classifiedReader fails every read with a classified error.
+type classifiedReader struct{}
+
+func (classifiedReader) Read([]byte) (int, error) {
+	return 0, &classifiedDecodeError{status: 503, err: errors.New("upstream unavailable")}
+}
+
+// TestBindJSON_PreservesClassifiedErrors tests that errors which already
+// declare an HTTP status are not wrapped as malformed JSON.
+func TestBindJSON_PreservesClassifiedErrors(t *testing.T) {
+	t.Parallel()
+
+	policies := []struct {
+		name string
+		opts []Option
+	}{
+		{name: "default", opts: nil},
+		{name: "unknown warn", opts: []Option{WithUnknownFields(UnknownWarn)}},
+		{name: "unknown error", opts: []Option{WithUnknownFields(UnknownError)}},
+	}
+
+	check := func(t *testing.T, err error) {
+		t.Helper()
+		require.Error(t, err)
+		var typed interface{ HTTPStatus() int }
+		require.ErrorAs(t, err, &typed)
+		assert.Equal(t, 503, typed.HTTPStatus())
+		var decodeErr *JSONDecodeError
+		assert.NotErrorAs(t, err, &decodeErr)
+		assert.ErrorContains(t, err, "upstream unavailable")
+	}
+
+	for _, policy := range policies {
+		t.Run("custom unmarshaler/"+policy.name, func(t *testing.T) {
+			t.Parallel()
+
+			body := []byte(`{"value":"x"}`)
+
+			var byValue classifiedPayload
+			check(t, JSONTo(body, &byValue, policy.opts...))
+
+			_, bytesErr := JSON[classifiedPayload](body, policy.opts...)
+			check(t, bytesErr)
+
+			_, readerErr := JSONReader[classifiedPayload](bytes.NewReader(body), policy.opts...)
+			check(t, readerErr)
+		})
+
+		t.Run("wrapped classified error/"+policy.name, func(t *testing.T) {
+			t.Parallel()
+
+			body := []byte(`{"value":"x"}`)
+
+			var byValue classifiedWrappedPayload
+			check(t, JSONTo(body, &byValue, policy.opts...))
+
+			_, readerErr := JSONReader[classifiedWrappedPayload](bytes.NewReader(body), policy.opts...)
+			check(t, readerErr)
+		})
+
+		t.Run("reader error/"+policy.name, func(t *testing.T) {
+			t.Parallel()
+
+			_, err := JSONReader[classifiedPayload](classifiedReader{}, policy.opts...)
+			check(t, err)
+		})
+	}
+}
+
+// failingReader returns a partial JSON object and then fails with an ordinary
+// I/O error that declares no HTTP status.
+type failingReader struct {
+	data []byte
+	err  error
+	done bool
+}
+
+func (r *failingReader) Read(p []byte) (int, error) {
+	if !r.done && len(r.data) > 0 {
+		n := copy(p, r.data)
+		r.data = r.data[n:]
+		return n, nil
+	}
+	r.done = true
+	return 0, r.err
+}
+
+type readerIOPayload struct {
+	Value string `json:"value"`
+}
+
+// TestBindJSON_PreservesReaderIOErrors tests that an unclassified reader
+// failure is returned unchanged on the streaming path, as it is on the
+// buffered paths, and is not reported as invalid JSON.
+func TestBindJSON_PreservesReaderIOErrors(t *testing.T) {
+	t.Parallel()
+
+	policies := []struct {
+		name string
+		opts []Option
+	}{
+		{name: "default", opts: nil},
+		{name: "unknown warn", opts: []Option{WithUnknownFields(UnknownWarn)}},
+		{name: "unknown error", opts: []Option{WithUnknownFields(UnknownError)}},
+	}
+
+	for _, policy := range policies {
+		t.Run(policy.name, func(t *testing.T) {
+			t.Parallel()
+
+			ioErr := &os.PathError{Op: "read", Path: "body", Err: os.ErrPermission}
+
+			_, err := JSONReader[readerIOPayload](&failingReader{data: []byte(`{"value":`), err: ioErr}, policy.opts...)
+			require.Error(t, err)
+			var pathErr *os.PathError
+			require.ErrorAs(t, err, &pathErr)
+			assert.ErrorIs(t, err, os.ErrPermission)
+			var decodeErr *JSONDecodeError
+			assert.NotErrorAs(t, err, &decodeErr)
+
+			var out readerIOPayload
+			err = JSONReaderTo(&failingReader{data: []byte(`{"value":`), err: ioErr}, &out, policy.opts...)
+			require.Error(t, err)
+			require.ErrorAs(t, err, &pathErr)
+			assert.NotErrorAs(t, err, &decodeErr)
+
+			// Truncated JSON with a normal EOF is still invalid JSON (400).
+			_, truncErr := JSONReader[readerIOPayload](strings.NewReader(`{"value":`), policy.opts...)
+			require.Error(t, truncErr)
+			require.ErrorAs(t, truncErr, &decodeErr)
+			assert.Equal(t, 400, decodeErr.HTTPStatus())
+		})
+	}
+}
+
+// TestBindJSON_PreservesInvalidDestinationErrors tests that an invalid
+// destination (a non-pointer, a typed-nil pointer or a typed-nil map pointer)
+// is returned as *json.InvalidUnmarshalError instead of being reported as
+// malformed JSON, while malformed bodies still return *JSONDecodeError.
+func TestBindJSON_PreservesInvalidDestinationErrors(t *testing.T) {
+	t.Parallel()
+
+	policies := []struct {
+		name string
+		opts []Option
+	}{
+		{name: "default", opts: nil},
+		{name: "unknown warn", opts: []Option{WithUnknownFields(UnknownWarn)}},
+		{name: "unknown error", opts: []Option{WithUnknownFields(UnknownError)}},
+	}
+
+	body := []byte(`{}`)
+
+	check := func(t *testing.T, err error) {
+		t.Helper()
+		require.Error(t, err)
+		var invalid *json.InvalidUnmarshalError
+		require.ErrorAs(t, err, &invalid)
+		var decodeErr *JSONDecodeError
+		assert.NotErrorAs(t, err, &decodeErr)
+	}
+
+	for _, policy := range policies {
+		t.Run(policy.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Non-pointer struct destination.
+			check(t, JSONTo(body, readerIOPayload{}, policy.opts...))
+			check(t, JSONReaderTo(bytes.NewReader(body), readerIOPayload{}, policy.opts...))
+
+			// Typed-nil struct pointer destination.
+			var nilStruct *readerIOPayload
+			check(t, JSONTo(body, nilStruct, policy.opts...))
+			check(t, JSONReaderTo(bytes.NewReader(body), nilStruct, policy.opts...))
+
+			// Typed-nil map pointer destination.
+			var nilMap *map[string]any
+			check(t, JSONTo(body, nilMap, policy.opts...))
+			check(t, JSONReaderTo(bytes.NewReader(body), nilMap, policy.opts...))
+
+			// Malformed JSON still reports invalid JSON (400).
+			var out readerIOPayload
+			err := JSONTo([]byte(`{"value":`), &out, policy.opts...)
+			require.Error(t, err)
+			var decodeErr *JSONDecodeError
+			require.ErrorAs(t, err, &decodeErr)
+			assert.Equal(t, 400, decodeErr.HTTPStatus())
+		})
+	}
+}
+
+// unexportedEmbeddedPayload has a nil embedded pointer to an unexported struct.
+// encoding/json rejects decoded values for it because it cannot allocate the
+// unexported embedded type.
+type unexportedEmbeddedPayload struct {
+	Value string `json:"value"`
+}
+
+type payloadWithUnexportedEmbedded struct {
+	*unexportedEmbeddedPayload
+}
+
+// TestBindJSON_PreservesDecoderConfigurationErrors tests that a decoding
+// failure caused by the destination type (a nil embedded pointer to an
+// unexported struct) is not wrapped as malformed JSON, while malformed bodies
+// still return *JSONDecodeError.
+func TestBindJSON_PreservesDecoderConfigurationErrors(t *testing.T) {
+	t.Parallel()
+
+	policies := []struct {
+		name string
+		opts []Option
+	}{
+		{name: "default", opts: nil},
+		{name: "unknown warn", opts: []Option{WithUnknownFields(UnknownWarn)}},
+		{name: "unknown error", opts: []Option{WithUnknownFields(UnknownError)}},
+	}
+
+	body := []byte(`{"value":"set"}`)
+
+	check := func(t *testing.T, err error) {
+		t.Helper()
+		require.Error(t, err)
+		var decodeErr *JSONDecodeError
+		assert.NotErrorAs(t, err, &decodeErr)
+		assert.ErrorContains(t, err, "cannot set embedded pointer to unexported struct")
+	}
+
+	for _, policy := range policies {
+		t.Run(policy.name, func(t *testing.T) {
+			t.Parallel()
+
+			var out payloadWithUnexportedEmbedded
+			check(t, JSONTo(body, &out, policy.opts...))
+
+			var readerOut payloadWithUnexportedEmbedded
+			check(t, JSONReaderTo(bytes.NewReader(body), &readerOut, policy.opts...))
+
+			// Malformed JSON still reports invalid JSON (400).
+			var malformedOut payloadWithUnexportedEmbedded
+			err := JSONTo([]byte(`{"value":`), &malformedOut, policy.opts...)
+			require.Error(t, err)
+			var decodeErr *JSONDecodeError
+			require.ErrorAs(t, err, &decodeErr)
+			assert.Equal(t, 400, decodeErr.HTTPStatus())
+		})
+	}
 }

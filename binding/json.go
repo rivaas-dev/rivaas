@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"reflect"
 	"strings"
@@ -38,6 +39,7 @@ import (
 //   - [ErrOutMustBePointer]: T is not a struct type
 //   - [ErrMaxDepthExceeded]: struct nesting exceeds maximum depth
 //   - [UnknownFieldError]: when [WithUnknownFields] is [UnknownError] and unknown fields are present
+//   - [JSONDecodeError]: when the JSON body is malformed, truncated, empty, or has a value of the wrong type
 //   - [BindError]: field-level binding errors with detailed context
 //   - [MultiError]: when [WithAllErrors] is used and multiple errors occur
 func JSON[T any](body []byte, opts ...Option) (T, error) {
@@ -64,6 +66,7 @@ func JSON[T any](body []byte, opts ...Option) (T, error) {
 //   - [ErrOutMustBePointer]: T is not a struct type
 //   - [ErrMaxDepthExceeded]: struct nesting exceeds maximum depth
 //   - [UnknownFieldError]: when [WithUnknownFields] is [UnknownError] and unknown fields are present
+//   - [JSONDecodeError]: when the JSON body is malformed, truncated, empty, or has a value of the wrong type
 //   - [BindError]: field-level binding errors with detailed context
 func JSONReader[T any](r io.Reader, opts ...Option) (T, error) {
 	var result T
@@ -131,13 +134,19 @@ func bindJSONReaderInternal(out any, r io.Reader, cfg *config) error {
 	}
 
 	// Fast path: no unknown-field detection, no defaults — stream decode.
-	decoder := json.NewDecoder(r)
+	// Track reader failures so an I/O error from r is returned unchanged,
+	// as on the buffered path, instead of being reported as invalid JSON.
+	tracked := &errorRecordingReader{r: r}
+	decoder := json.NewDecoder(tracked)
 	if cfg.jsonUseNumber {
 		decoder.UseNumber()
 	}
 	if err := decoder.Decode(out); err != nil {
 		cfg.trackError()
-		return err
+		if tracked.err != nil && errors.Is(err, tracked.err) {
+			return err
+		}
+		return wrapJSONDecodeError(err)
 	}
 
 	return nil
@@ -165,7 +174,7 @@ func bindJSONBytesInternal(out any, body []byte, cfg *config) error {
 				return &UnknownFieldError{Fields: []string{fieldName}}
 			}
 
-			return err
+			return wrapJSONDecodeError(err)
 		}
 
 	case UnknownWarn:
@@ -184,7 +193,7 @@ func bindJSONBytesInternal(out any, body []byte, cfg *config) error {
 		}
 		if err := decoder.Decode(out); err != nil {
 			cfg.trackError()
-			return err
+			return wrapJSONDecodeError(err)
 		}
 	}
 
@@ -208,7 +217,7 @@ func bindJSONWithWarnings(ctx context.Context, out any, body []byte, cfg *config
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(body, &raw); err != nil {
 		cfg.trackError()
-		return err
+		return wrapJSONDecodeError(err)
 	}
 
 	// Check context before expensive operations
@@ -229,7 +238,7 @@ func bindJSONWithWarnings(ctx context.Context, out any, body []byte, cfg *config
 		cfg.unknowns = append(cfg.unknowns, path)
 	}); err != nil {
 		cfg.trackError()
-		return err
+		return wrapJSONDecodeError(err)
 	}
 
 	// Second: decode into target struct (using original bytes for efficiency)
@@ -239,10 +248,74 @@ func bindJSONWithWarnings(ctx context.Context, out any, body []byte, cfg *config
 	}
 	if err := decoder.Decode(out); err != nil {
 		cfg.trackError()
-		return err
+		return wrapJSONDecodeError(err)
 	}
 
 	return nil
+}
+
+// errorRecordingReader remembers the first non-EOF error returned by the
+// wrapped reader. The streaming decode path uses it to return reader I/O
+// failures unchanged instead of wrapping them as malformed JSON.
+type errorRecordingReader struct {
+	r   io.Reader
+	err error
+}
+
+func (er *errorRecordingReader) Read(p []byte) (int, error) {
+	n, err := er.r.Read(p)
+	if err != nil && !errors.Is(err, io.EOF) && er.err == nil {
+		er.err = err
+	}
+	return n, err
+}
+
+// errorType is implemented by errors that declare their own HTTP status,
+// such as rivaas.dev/errors.ErrorType and errors wrapped with
+// rivaas.dev/errors.WithStatus.
+type errorType interface {
+	error
+	HTTPStatus() int
+}
+
+// wrapJSONDecodeError wraps an encoding/json decoding error in a
+// [JSONDecodeError] so it resolves to HTTP status 400. Errors that are
+// already a [JSONDecodeError], or that declare their own HTTP status (for
+// example, an error returned by a custom UnmarshalJSON through
+// rivaas.dev/errors.WithStatus), are returned unchanged so their status
+// and redaction behavior stay intact. Destination configuration failures (a
+// non-pointer or typed-nil out value, or a nil embedded pointer to an
+// unexported struct) are handler programming errors, not bad client input, so
+// they are also returned unchanged and keep their server error status.
+func wrapJSONDecodeError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var decodeErr *JSONDecodeError
+	if errors.As(err, &decodeErr) {
+		return err
+	}
+	var typed errorType
+	if errors.As(err, &typed) {
+		return err
+	}
+	if isJSONDestinationError(err) {
+		return err
+	}
+	return &JSONDecodeError{Err: err}
+}
+
+// isJSONDestinationError reports whether err comes from encoding/json because
+// the destination value cannot be decoded into, not because the request body
+// is invalid. encoding/json reports a non-pointer or typed-nil destination as
+// [json.InvalidUnmarshalError], but a nil embedded pointer to an unexported
+// struct is only a plain error, so match that message as well.
+func isJSONDestinationError(err error) bool {
+	var invalidDest *json.InvalidUnmarshalError
+	if errors.As(err, &invalidDest) {
+		return true
+	}
+	return strings.Contains(err.Error(), "cannot set embedded pointer to unexported struct")
 }
 
 // applyJSONDefaults walks a decoded struct and applies default:"..." values

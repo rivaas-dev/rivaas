@@ -301,6 +301,37 @@ func (e *UnknownFieldError) Code() string {
 	return "unknown_field"
 }
 
+// JSONDecodeError is returned when a JSON body cannot be decoded into the
+// target type, for example when the body is malformed, truncated, empty, or
+// has a value of the wrong type. It wraps the error from encoding/json, so
+// errors such as *json.SyntaxError, *json.UnmarshalTypeError, io.EOF and
+// io.ErrUnexpectedEOF stay reachable with errors.As and errors.Is.
+//
+// It implements rivaas.dev/errors.ErrorType with HTTP status 400.
+type JSONDecodeError struct {
+	Err error // Underlying error from encoding/json
+}
+
+// Error returns the underlying decoding error message.
+func (e *JSONDecodeError) Error() string {
+	return e.Err.Error()
+}
+
+// Unwrap returns the underlying decoding error for errors.Is/As compatibility.
+func (e *JSONDecodeError) Unwrap() error {
+	return e.Err
+}
+
+// HTTPStatus implements rivaas.dev/errors.ErrorType.
+func (e *JSONDecodeError) HTTPStatus() int {
+	return 400 // Bad Request
+}
+
+// Code implements rivaas.dev/errors.ErrorCode.
+func (e *JSONDecodeError) Code() string {
+	return "invalid_json"
+}
+
 // MultiError aggregates multiple binding errors.
 // It is returned when [WithAllErrors] is used and multiple fields fail binding.
 //
