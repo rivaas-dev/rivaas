@@ -1240,3 +1240,59 @@ func TestBindJSON_PreservesReaderIOErrors(t *testing.T) {
 		})
 	}
 }
+
+// TestBindJSON_PreservesInvalidDestinationErrors tests that an invalid
+// destination (a non-pointer, a typed-nil pointer or a typed-nil map pointer)
+// is returned as *json.InvalidUnmarshalError instead of being reported as
+// malformed JSON, while malformed bodies still return *JSONDecodeError.
+func TestBindJSON_PreservesInvalidDestinationErrors(t *testing.T) {
+	t.Parallel()
+
+	policies := []struct {
+		name string
+		opts []Option
+	}{
+		{name: "default", opts: nil},
+		{name: "unknown warn", opts: []Option{WithUnknownFields(UnknownWarn)}},
+		{name: "unknown error", opts: []Option{WithUnknownFields(UnknownError)}},
+	}
+
+	body := []byte(`{}`)
+
+	check := func(t *testing.T, err error) {
+		t.Helper()
+		require.Error(t, err)
+		var invalid *json.InvalidUnmarshalError
+		require.ErrorAs(t, err, &invalid)
+		var decodeErr *JSONDecodeError
+		assert.NotErrorAs(t, err, &decodeErr)
+	}
+
+	for _, policy := range policies {
+		t.Run(policy.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Non-pointer struct destination.
+			check(t, JSONTo(body, readerIOPayload{}, policy.opts...))
+			check(t, JSONReaderTo(bytes.NewReader(body), readerIOPayload{}, policy.opts...))
+
+			// Typed-nil struct pointer destination.
+			var nilStruct *readerIOPayload
+			check(t, JSONTo(body, nilStruct, policy.opts...))
+			check(t, JSONReaderTo(bytes.NewReader(body), nilStruct, policy.opts...))
+
+			// Typed-nil map pointer destination.
+			var nilMap *map[string]any
+			check(t, JSONTo(body, nilMap, policy.opts...))
+			check(t, JSONReaderTo(bytes.NewReader(body), nilMap, policy.opts...))
+
+			// Malformed JSON still reports invalid JSON (400).
+			var out readerIOPayload
+			err := JSONTo([]byte(`{"value":`), &out, policy.opts...)
+			require.Error(t, err)
+			var decodeErr *JSONDecodeError
+			require.ErrorAs(t, err, &decodeErr)
+			assert.Equal(t, 400, decodeErr.HTTPStatus())
+		})
+	}
+}

@@ -283,7 +283,10 @@ type errorType interface {
 // already a [JSONDecodeError], or that declare their own HTTP status (for
 // example, an error returned by a custom UnmarshalJSON through
 // rivaas.dev/errors.WithStatus), are returned unchanged so their status
-// and redaction behavior stay intact.
+// and redaction behavior stay intact. Invalid destinations (a non-pointer
+// or typed-nil out value) are handler programming errors, not bad client
+// input, so [json.InvalidUnmarshalError] is also returned unchanged and
+// keeps its server error status.
 func wrapJSONDecodeError(err error) error {
 	if err == nil {
 		return nil
@@ -294,6 +297,10 @@ func wrapJSONDecodeError(err error) error {
 	}
 	var typed errorType
 	if errors.As(err, &typed) {
+		return err
+	}
+	var invalidDest *json.InvalidUnmarshalError
+	if errors.As(err, &invalidDest) {
 		return err
 	}
 	return &JSONDecodeError{Err: err}

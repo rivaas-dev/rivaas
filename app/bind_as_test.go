@@ -409,6 +409,20 @@ func TestContext_MustBindAs(t *testing.T) {
 		}
 	})
 
+	t.Run("invalid destination writes 500", func(t *testing.T) {
+		t.Parallel()
+
+		c, err := TestContextWithBody("POST", "/test", map[string]any{"name": "Alice"})
+		require.NoError(t, err)
+
+		var dest *map[string]any
+		assert.False(t, c.MustBind(dest))
+
+		rec := responseRecorder(t, c)
+		assert.Equal(t, http.StatusInternalServerError, rec.Code)
+		assert.NotEmpty(t, rec.Body.String())
+	})
+
 	t.Run("partial option", func(t *testing.T) {
 		t.Parallel()
 
