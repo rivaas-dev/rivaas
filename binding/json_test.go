@@ -18,6 +18,9 @@ package binding
 
 import (
 	"bytes"
+	"encoding/json"
+	"errors"
+	"io"
 	"net"
 	"net/url"
 	"testing"
@@ -139,6 +142,100 @@ func TestBindJSON_ErrorCases(t *testing.T) {
 				require.NoError(t, err)
 			}
 		})
+	}
+}
+
+// TestBindJSON_DecodeErrorStatus tests that JSON decoding failures report HTTP 400
+// and keep the encoding/json error reachable.
+func TestBindJSON_DecodeErrorStatus(t *testing.T) {
+	t.Parallel()
+
+	type User struct {
+		Name string `json:"name"`
+	}
+
+	tests := []struct {
+		name  string
+		body  string
+		check func(t *testing.T, err error)
+	}{
+		{
+			name: "wrong type",
+			body: `{"name": 1}`,
+			check: func(t *testing.T, err error) {
+				t.Helper()
+				var typeErr *json.UnmarshalTypeError
+				require.ErrorAs(t, err, &typeErr)
+				assert.Equal(t, "name", typeErr.Field)
+			},
+		},
+		{
+			name: "malformed JSON",
+			body: `not json`,
+			check: func(t *testing.T, err error) {
+				t.Helper()
+				var syntaxErr *json.SyntaxError
+				require.ErrorAs(t, err, &syntaxErr)
+			},
+		},
+		{
+			name: "truncated JSON",
+			body: `{"name":`,
+			check: func(t *testing.T, err error) {
+				t.Helper()
+				var syntaxErr *json.SyntaxError
+				if !errors.As(err, &syntaxErr) {
+					require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+				}
+			},
+		},
+		{
+			name: "empty body",
+			body: ``,
+			check: func(t *testing.T, err error) {
+				t.Helper()
+				var syntaxErr *json.SyntaxError
+				if !errors.As(err, &syntaxErr) {
+					require.ErrorIs(t, err, io.EOF)
+				}
+			},
+		},
+	}
+
+	policies := []struct {
+		name string
+		opts []Option
+	}{
+		{name: "default", opts: nil},
+		{name: "unknown warn", opts: []Option{WithUnknownFields(UnknownWarn)}},
+		{name: "unknown error", opts: []Option{WithUnknownFields(UnknownError)}},
+	}
+
+	for _, tt := range tests {
+		for _, policy := range policies {
+			t.Run(tt.name+"/"+policy.name, func(t *testing.T) {
+				t.Parallel()
+
+				var user User
+				err := JSONTo([]byte(tt.body), &user, policy.opts...)
+				require.Error(t, err)
+
+				var decodeErr *JSONDecodeError
+				require.ErrorAs(t, err, &decodeErr)
+				assert.Equal(t, 400, decodeErr.HTTPStatus())
+				assert.Equal(t, "invalid_json", decodeErr.Code())
+				tt.check(t, err)
+
+				_, readerErr := JSONReader[User](bytes.NewReader([]byte(tt.body)), policy.opts...)
+				require.Error(t, readerErr)
+
+				var readerDecodeErr *JSONDecodeError
+				require.ErrorAs(t, readerErr, &readerDecodeErr)
+				assert.Equal(t, 400, readerDecodeErr.HTTPStatus())
+				assert.Equal(t, "invalid_json", readerDecodeErr.Code())
+				tt.check(t, readerErr)
+			})
+		}
 	}
 }
 

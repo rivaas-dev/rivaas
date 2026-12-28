@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"reflect"
 	"strings"
@@ -38,6 +39,7 @@ import (
 //   - [ErrOutMustBePointer]: T is not a struct type
 //   - [ErrMaxDepthExceeded]: struct nesting exceeds maximum depth
 //   - [UnknownFieldError]: when [WithUnknownFields] is [UnknownError] and unknown fields are present
+//   - [JSONDecodeError]: when the JSON body is malformed, truncated, empty, or has a value of the wrong type
 //   - [BindError]: field-level binding errors with detailed context
 //   - [MultiError]: when [WithAllErrors] is used and multiple errors occur
 func JSON[T any](body []byte, opts ...Option) (T, error) {
@@ -64,6 +66,7 @@ func JSON[T any](body []byte, opts ...Option) (T, error) {
 //   - [ErrOutMustBePointer]: T is not a struct type
 //   - [ErrMaxDepthExceeded]: struct nesting exceeds maximum depth
 //   - [UnknownFieldError]: when [WithUnknownFields] is [UnknownError] and unknown fields are present
+//   - [JSONDecodeError]: when the JSON body is malformed, truncated, empty, or has a value of the wrong type
 //   - [BindError]: field-level binding errors with detailed context
 func JSONReader[T any](r io.Reader, opts ...Option) (T, error) {
 	var result T
@@ -137,7 +140,7 @@ func bindJSONReaderInternal(out any, r io.Reader, cfg *config) error {
 	}
 	if err := decoder.Decode(out); err != nil {
 		cfg.trackError()
-		return err
+		return wrapJSONDecodeError(err)
 	}
 
 	return nil
@@ -165,7 +168,7 @@ func bindJSONBytesInternal(out any, body []byte, cfg *config) error {
 				return &UnknownFieldError{Fields: []string{fieldName}}
 			}
 
-			return err
+			return wrapJSONDecodeError(err)
 		}
 
 	case UnknownWarn:
@@ -184,7 +187,7 @@ func bindJSONBytesInternal(out any, body []byte, cfg *config) error {
 		}
 		if err := decoder.Decode(out); err != nil {
 			cfg.trackError()
-			return err
+			return wrapJSONDecodeError(err)
 		}
 	}
 
@@ -208,7 +211,7 @@ func bindJSONWithWarnings(ctx context.Context, out any, body []byte, cfg *config
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(body, &raw); err != nil {
 		cfg.trackError()
-		return err
+		return wrapJSONDecodeError(err)
 	}
 
 	// Check context before expensive operations
@@ -229,7 +232,7 @@ func bindJSONWithWarnings(ctx context.Context, out any, body []byte, cfg *config
 		cfg.unknowns = append(cfg.unknowns, path)
 	}); err != nil {
 		cfg.trackError()
-		return err
+		return wrapJSONDecodeError(err)
 	}
 
 	// Second: decode into target struct (using original bytes for efficiency)
@@ -239,10 +242,24 @@ func bindJSONWithWarnings(ctx context.Context, out any, body []byte, cfg *config
 	}
 	if err := decoder.Decode(out); err != nil {
 		cfg.trackError()
-		return err
+		return wrapJSONDecodeError(err)
 	}
 
 	return nil
+}
+
+// wrapJSONDecodeError wraps an encoding/json decoding error in a
+// [JSONDecodeError] so it resolves to HTTP status 400. Errors that are
+// already a [JSONDecodeError] are returned unchanged.
+func wrapJSONDecodeError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var decodeErr *JSONDecodeError
+	if errors.As(err, &decodeErr) {
+		return err
+	}
+	return &JSONDecodeError{Err: err}
 }
 
 // applyJSONDefaults walks a decoded struct and applies default:"..." values
