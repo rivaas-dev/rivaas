@@ -1296,3 +1296,61 @@ func TestBindJSON_PreservesInvalidDestinationErrors(t *testing.T) {
 		})
 	}
 }
+
+// unexportedEmbeddedPayload has a nil embedded pointer to an unexported struct.
+// encoding/json rejects decoded values for it because it cannot allocate the
+// unexported embedded type.
+type unexportedEmbeddedPayload struct {
+	Value string `json:"value"`
+}
+
+type payloadWithUnexportedEmbedded struct {
+	*unexportedEmbeddedPayload
+}
+
+// TestBindJSON_PreservesDecoderConfigurationErrors tests that a decoding
+// failure caused by the destination type (a nil embedded pointer to an
+// unexported struct) is not wrapped as malformed JSON, while malformed bodies
+// still return *JSONDecodeError.
+func TestBindJSON_PreservesDecoderConfigurationErrors(t *testing.T) {
+	t.Parallel()
+
+	policies := []struct {
+		name string
+		opts []Option
+	}{
+		{name: "default", opts: nil},
+		{name: "unknown warn", opts: []Option{WithUnknownFields(UnknownWarn)}},
+		{name: "unknown error", opts: []Option{WithUnknownFields(UnknownError)}},
+	}
+
+	body := []byte(`{"value":"set"}`)
+
+	check := func(t *testing.T, err error) {
+		t.Helper()
+		require.Error(t, err)
+		var decodeErr *JSONDecodeError
+		assert.NotErrorAs(t, err, &decodeErr)
+		assert.ErrorContains(t, err, "cannot set embedded pointer to unexported struct")
+	}
+
+	for _, policy := range policies {
+		t.Run(policy.name, func(t *testing.T) {
+			t.Parallel()
+
+			var out payloadWithUnexportedEmbedded
+			check(t, JSONTo(body, &out, policy.opts...))
+
+			var readerOut payloadWithUnexportedEmbedded
+			check(t, JSONReaderTo(bytes.NewReader(body), &readerOut, policy.opts...))
+
+			// Malformed JSON still reports invalid JSON (400).
+			var malformedOut payloadWithUnexportedEmbedded
+			err := JSONTo([]byte(`{"value":`), &malformedOut, policy.opts...)
+			require.Error(t, err)
+			var decodeErr *JSONDecodeError
+			require.ErrorAs(t, err, &decodeErr)
+			assert.Equal(t, 400, decodeErr.HTTPStatus())
+		})
+	}
+}

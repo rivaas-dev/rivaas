@@ -283,10 +283,10 @@ type errorType interface {
 // already a [JSONDecodeError], or that declare their own HTTP status (for
 // example, an error returned by a custom UnmarshalJSON through
 // rivaas.dev/errors.WithStatus), are returned unchanged so their status
-// and redaction behavior stay intact. Invalid destinations (a non-pointer
-// or typed-nil out value) are handler programming errors, not bad client
-// input, so [json.InvalidUnmarshalError] is also returned unchanged and
-// keeps its server error status.
+// and redaction behavior stay intact. Destination configuration failures (a
+// non-pointer or typed-nil out value, or a nil embedded pointer to an
+// unexported struct) are handler programming errors, not bad client input, so
+// they are also returned unchanged and keep their server error status.
 func wrapJSONDecodeError(err error) error {
 	if err == nil {
 		return nil
@@ -299,11 +299,23 @@ func wrapJSONDecodeError(err error) error {
 	if errors.As(err, &typed) {
 		return err
 	}
-	var invalidDest *json.InvalidUnmarshalError
-	if errors.As(err, &invalidDest) {
+	if isJSONDestinationError(err) {
 		return err
 	}
 	return &JSONDecodeError{Err: err}
+}
+
+// isJSONDestinationError reports whether err comes from encoding/json because
+// the destination value cannot be decoded into, not because the request body
+// is invalid. encoding/json reports a non-pointer or typed-nil destination as
+// [json.InvalidUnmarshalError], but a nil embedded pointer to an unexported
+// struct is only a plain error, so match that message as well.
+func isJSONDestinationError(err error) bool {
+	var invalidDest *json.InvalidUnmarshalError
+	if errors.As(err, &invalidDest) {
+		return true
+	}
+	return strings.Contains(err.Error(), "cannot set embedded pointer to unexported struct")
 }
 
 // applyJSONDefaults walks a decoded struct and applies default:"..." values
