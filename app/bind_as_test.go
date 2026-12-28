@@ -350,6 +350,34 @@ func TestContext_MustBindAs(t *testing.T) {
 		assert.NotEmpty(t, rec.Body.String())
 	})
 
+	t.Run("JSON decode errors write 400", func(t *testing.T) {
+		t.Parallel()
+
+		for _, tc := range []struct {
+			name string
+			body any
+		}{
+			{name: "wrong type", body: map[string]any{"name": 1}},
+			{name: "not an object", body: "not-json"},
+			{name: "empty body", body: nil},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+
+				c, err := TestContextWithBody("POST", "/test", tc.body)
+				require.NoError(t, err)
+
+				req, ok := c.MustBindAs[testBindRequest]()
+				assert.False(t, ok)
+				assert.Equal(t, testBindRequest{}, req)
+
+				rec := responseRecorder(t, c)
+				assert.Equal(t, http.StatusBadRequest, rec.Code)
+				assert.NotEmpty(t, rec.Body.String())
+			})
+		}
+	})
+
 	t.Run("partial option", func(t *testing.T) {
 		t.Parallel()
 
