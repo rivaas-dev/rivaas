@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/url"
@@ -1072,4 +1073,102 @@ func TestBindJSON_Defaults_JSONTo(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "db.internal", p.Host)
 	assert.Equal(t, 3000, p.Port)
+}
+
+// classifiedDecodeError is an error that declares its own HTTP status, like
+// an error wrapped with rivaas.dev/errors.WithStatus.
+type classifiedDecodeError struct {
+	status int
+	err    error
+}
+
+func (e *classifiedDecodeError) Error() string   { return e.err.Error() }
+func (e *classifiedDecodeError) Unwrap() error   { return e.err }
+func (e *classifiedDecodeError) HTTPStatus() int { return e.status }
+
+// classifiedPayload always fails to decode with a classified error.
+type classifiedPayload struct {
+	Value string `json:"value"`
+}
+
+func (p *classifiedPayload) UnmarshalJSON([]byte) error {
+	return &classifiedDecodeError{status: 503, err: errors.New("upstream unavailable")}
+}
+
+// classifiedWrappedPayload fails to decode with a wrapped classified error.
+type classifiedWrappedPayload struct {
+	Value string `json:"value"`
+}
+
+func (p *classifiedWrappedPayload) UnmarshalJSON([]byte) error {
+	return fmt.Errorf("decode: %w", &classifiedDecodeError{status: 503, err: errors.New("upstream unavailable")})
+}
+
+// classifiedReader fails every read with a classified error.
+type classifiedReader struct{}
+
+func (classifiedReader) Read([]byte) (int, error) {
+	return 0, &classifiedDecodeError{status: 503, err: errors.New("upstream unavailable")}
+}
+
+// TestBindJSON_PreservesClassifiedErrors tests that errors which already
+// declare an HTTP status are not wrapped as malformed JSON.
+func TestBindJSON_PreservesClassifiedErrors(t *testing.T) {
+	t.Parallel()
+
+	policies := []struct {
+		name string
+		opts []Option
+	}{
+		{name: "default", opts: nil},
+		{name: "unknown warn", opts: []Option{WithUnknownFields(UnknownWarn)}},
+		{name: "unknown error", opts: []Option{WithUnknownFields(UnknownError)}},
+	}
+
+	check := func(t *testing.T, err error) {
+		t.Helper()
+		require.Error(t, err)
+		var typed interface{ HTTPStatus() int }
+		require.ErrorAs(t, err, &typed)
+		assert.Equal(t, 503, typed.HTTPStatus())
+		var decodeErr *JSONDecodeError
+		assert.NotErrorAs(t, err, &decodeErr)
+		assert.ErrorContains(t, err, "upstream unavailable")
+	}
+
+	for _, policy := range policies {
+		t.Run("custom unmarshaler/"+policy.name, func(t *testing.T) {
+			t.Parallel()
+
+			body := []byte(`{"value":"x"}`)
+
+			var byValue classifiedPayload
+			check(t, JSONTo(body, &byValue, policy.opts...))
+
+			_, bytesErr := JSON[classifiedPayload](body, policy.opts...)
+			check(t, bytesErr)
+
+			_, readerErr := JSONReader[classifiedPayload](bytes.NewReader(body), policy.opts...)
+			check(t, readerErr)
+		})
+
+		t.Run("wrapped classified error/"+policy.name, func(t *testing.T) {
+			t.Parallel()
+
+			body := []byte(`{"value":"x"}`)
+
+			var byValue classifiedWrappedPayload
+			check(t, JSONTo(body, &byValue, policy.opts...))
+
+			_, readerErr := JSONReader[classifiedWrappedPayload](bytes.NewReader(body), policy.opts...)
+			check(t, readerErr)
+		})
+
+		t.Run("reader error/"+policy.name, func(t *testing.T) {
+			t.Parallel()
+
+			_, err := JSONReader[classifiedPayload](classifiedReader{}, policy.opts...)
+			check(t, err)
+		})
+	}
 }

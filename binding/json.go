@@ -248,15 +248,30 @@ func bindJSONWithWarnings(ctx context.Context, out any, body []byte, cfg *config
 	return nil
 }
 
+// errorType is implemented by errors that declare their own HTTP status,
+// such as rivaas.dev/errors.ErrorType and errors wrapped with
+// rivaas.dev/errors.WithStatus.
+type errorType interface {
+	error
+	HTTPStatus() int
+}
+
 // wrapJSONDecodeError wraps an encoding/json decoding error in a
 // [JSONDecodeError] so it resolves to HTTP status 400. Errors that are
-// already a [JSONDecodeError] are returned unchanged.
+// already a [JSONDecodeError], or that declare their own HTTP status (for
+// example, an error returned by a custom UnmarshalJSON through
+// rivaas.dev/errors.WithStatus), are returned unchanged so their status
+// and redaction behavior stay intact.
 func wrapJSONDecodeError(err error) error {
 	if err == nil {
 		return nil
 	}
 	var decodeErr *JSONDecodeError
 	if errors.As(err, &decodeErr) {
+		return err
+	}
+	var typed errorType
+	if errors.As(err, &typed) {
 		return err
 	}
 	return &JSONDecodeError{Err: err}

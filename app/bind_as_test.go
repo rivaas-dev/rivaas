@@ -17,6 +17,8 @@
 package app
 
 import (
+	"encoding/json"
+	stderrors "errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -25,6 +27,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"rivaas.dev/binding"
+	riverrors "rivaas.dev/errors"
 	"rivaas.dev/validation"
 )
 
@@ -350,6 +353,34 @@ func TestContext_MustBindAs(t *testing.T) {
 		assert.NotEmpty(t, rec.Body.String())
 	})
 
+	t.Run("classified unmarshal error keeps status and hides details", func(t *testing.T) {
+		t.Parallel()
+
+		for _, expose := range []bool{false, true} {
+			t.Run(map[bool]string{false: "hidden", true: "exposed"}[expose], func(t *testing.T) {
+				t.Parallel()
+
+				a, err := New(WithExposeInternalErrors(expose))
+				require.NoError(t, err)
+
+				c, err := TestContextWithBodyAndApp(a, "POST", "/test", json.RawMessage(`{"value":"x"}`))
+				require.NoError(t, err)
+
+				req, ok := c.MustBindAs[classifiedBindRequest]()
+				assert.False(t, ok)
+				assert.Equal(t, classifiedBindRequest{}, req)
+
+				rec := responseRecorder(t, c)
+				assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
+				if expose {
+					assert.Contains(t, rec.Body.String(), "upstream unavailable")
+				} else {
+					assert.NotContains(t, rec.Body.String(), "upstream unavailable")
+				}
+			})
+		}
+	})
+
 	t.Run("JSON decode errors write 400", func(t *testing.T) {
 		t.Parallel()
 
@@ -577,4 +608,13 @@ func responseRecorder(t *testing.T, c *Context) *httptest.ResponseRecorder {
 	rec, ok := c.Response.(*httptest.ResponseRecorder)
 	require.True(t, ok)
 	return rec
+}
+
+// classifiedBindRequest fails to decode with an error that declares HTTP 503.
+type classifiedBindRequest struct {
+	Value string `json:"value"`
+}
+
+func (r *classifiedBindRequest) UnmarshalJSON([]byte) error {
+	return riverrors.WithStatus(stderrors.New("upstream unavailable"), http.StatusServiceUnavailable)
 }
